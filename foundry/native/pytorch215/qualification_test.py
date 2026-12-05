@@ -45,8 +45,23 @@ class QualificationTests(unittest.TestCase):
             if extension: z.writestr('torch/_C.cpython-312-x86_64-linux-gnu.so', b'fake test extension')
             z.writestr('torch-2.15.0.dist-info/METADATA', 'Name: torch\nVersion: '+(version or self.version)+'\n')
 
+    def test_profile_enabled_features_are_required(self):
+        profile = {"environment": {
+            "USE_TENSORPIPE": "1", "USE_FLASH_ATTENTION": "1",
+            "USE_MEM_EFF_ATTENTION": "1",
+        }}
+        self.assertEqual(q.runtime_feature_args(profile),
+                         ["--require-libuv", "--attention-backends", "flash", "efficient"])
+
+    def test_disabled_features_are_not_required(self):
+        self.assertEqual(q.runtime_feature_args({"environment": {
+            "USE_TENSORPIPE": "0", "USE_FLASH_ATTENTION": "0",
+            "USE_MEM_EFF_ATTENTION": "0",
+        }}), [])
+
     def test_valid_wheel_identity(self):
-        self.assertEqual(q.checked_wheel(self.build,self.state), self.wheel)
+        # Temporary-directory parents may be symlinks, as on macOS.
+        self.assertEqual(q.checked_wheel(self.build,self.state), self.wheel.resolve())
 
     def test_running_build_never_qualifies(self):
         self.state.update(state='running', wheel_built=False)

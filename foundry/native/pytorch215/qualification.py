@@ -81,6 +81,24 @@ def run_owned(argv: list[str], log: Path, timeout: int) -> int:
             raise
 
 
+def runtime_feature_args(profile: dict) -> list[str]:
+    """Require the optional runtime features explicitly enabled by this build."""
+    env = profile["environment"]
+    result = []
+    if env.get("USE_TENSORPIPE") == "1":
+        result.append("--require-libuv")
+    attention = [
+        name for name, flag in (
+            ("flash", "USE_FLASH_ATTENTION"),
+            ("efficient", "USE_MEM_EFF_ATTENTION"),
+        )
+        if env.get(flag) == "1"
+    ]
+    if attention:
+        result.extend(["--attention-backends", *attention])
+    return result
+
+
 def qualify(build: SourceBuild, timeout: int = 180) -> dict:
     if timeout < 30 or timeout > 300:
         raise ValueError('Qualification timeout must be between 30 and 300 seconds')
@@ -139,7 +157,9 @@ def qualify(build: SourceBuild, timeout: int = 180) -> dict:
                 '/workspace/vaso/foundry/native/pytorch215/qualification_runtime.py',
                 '--out', guest + '/runtime', '--expected', build.profile['torch']['version'],
                 '--torch-root', guest + '/installed/torch',
+                '--arch', build.profile['toolchain']['cuda_arch_list'],
             ]
+            request['argv'].extend(runtime_feature_args(build.profile))
             gpu_request = attempt / 'gpu-request.json'
             write_json(gpu_request, request)
             rc = run_owned(['bash', str(HERE / 'gpu_qualification.sh'), str(gpu_request)],

@@ -1,6 +1,7 @@
 {
-  "archive": "step-b-pending://torch/cu130/2a49ce5002ae07e742bf5eb1056c9d475be3cc8a9cf27f57fe541e75d07cd4b3",
-  "plan_key": "2a49ce5002ae07e742bf5eb1056c9d475be3cc8a9cf27f57fe541e75d07cd4b3",
+  "archive": "step-b-pending://torch/cu130/62dedab65c9d7dda7cbb6edaad07d325ad193014496e5da4540a5c074cd8a50a",
+  "plan_key": "62dedab65c9d7dda7cbb6edaad07d325ad193014496e5da4540a5c074cd8a50a",
+  "plan_key_kind": "descriptive-source-pin-not-action-digest",
   "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "source_commit": "2b3ec34829036a65cd9d1398ea72a0167dc37470"
 }

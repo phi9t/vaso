@@ -13,8 +13,9 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.profiler import profile,ProfilerActivity,record_function
 from parallel_components import run_parallel_components
+from runtime_features import check_features
 
-def worker(rank:int,world:int,output:str,expected:str,torch_root:str)->None:
+def worker(rank:int,world:int,output:str,expected:str,torch_root:str,arch:str='6.1')->None:
     out=Path(output)
     actual=Path(torch.__file__).resolve()
     if not str(actual).startswith(str(Path(torch_root).resolve())+os.sep):
@@ -23,8 +24,12 @@ def worker(rank:int,world:int,output:str,expected:str,torch_root:str)->None:
         raise RuntimeError(f'Expected {expected}, imported {torch.__version__}')
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
-    if torch.cuda.get_device_capability(rank)!=(6,1):raise RuntimeError('Expected SM61 device')
-    if expected.startswith('2.15.') and 'sm_61' not in torch.cuda.get_arch_list():raise RuntimeError('New wheel lacks explicit SM61 code')
+    capability = tuple(int(part) for part in arch.split('.'))
+    if torch.cuda.get_device_capability(rank) != capability:
+        raise RuntimeError(f'Expected compute capability {arch}')
+    sm = 'sm_' + arch.replace('.', '')
+    if expected.startswith('2.15.') and sm not in torch.cuda.get_arch_list():
+        raise RuntimeError(f'New wheel lacks explicit {sm} code')
     device=torch.device('cuda',rank)
     dist.init_process_group('nccl',init_method='file://'+str(out/'rendezvous'),rank=rank,world_size=world,timeout=datetime.timedelta(seconds=40))
     torch.manual_seed(711)
@@ -89,7 +94,7 @@ def worker(rank:int,world:int,output:str,expected:str,torch_root:str)->None:
     fr_entries=len(fr.get('entries',[]))
     if fr_entries==0:raise RuntimeError('Flight Recorder dump contains no collective entries')
     maps=Path('/proc/self/maps').read_text();cupti=sorted({line.split()[-1] for line in maps.splitlines() if 'libcupti.so' in line})
-    if any('.so.13' in x for x in cupti):raise RuntimeError('Unexpected CUPTI13 contamination in Pascal qualification')
+    if any('.so.13' in x for x in cupti):raise RuntimeError('Unexpected CUPTI13 contamination in CUDA12 qualification')
     result={'rank':rank,'passed':True,'torch_version':str(torch.__version__),'torch_path':str(actual),'cuda_version':torch.version.cuda,
         'arch_list':torch.cuda.get_arch_list(),'device':torch.cuda.get_device_name(rank),'capability':list(torch.cuda.get_device_capability(rank)),
         'numerical_checks':checks,'nccl_allreduce':float(val),'kineto_cuda_kernels':len(kernels),'kineto_cpu_ops':len(cpu),'cupti_libraries':cupti,
@@ -99,10 +104,14 @@ def worker(rank:int,world:int,output:str,expected:str,torch_root:str)->None:
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--out',required=True);p.add_argument('--expected',required=True);p.add_argument('--torch-root',required=True);p.add_argument('--control',action='store_true')
+    p.add_argument('--arch', choices=('6.1','9.0'), default='6.1')
+    p.add_argument('--require-libuv', action='store_true')
+    p.add_argument('--attention-backends', nargs='+', choices=('flash','efficient'), default=[])
     a=p.parse_args();out=Path(a.out);out.mkdir(parents=True,exist_ok=False)
     os.environ['TORCH_FR_BUFFER_SIZE']='4096';os.environ['TORCH_NCCL_TRACE_BUFFER_SIZE']='4096';os.environ['TORCH_NCCL_ENABLE_TIMING']='1'
     if torch.cuda.device_count()<2:raise RuntimeError('Two admitted GPUs required')
-    mp.spawn(worker,args=(2,str(out),a.expected,a.torch_root),nprocs=2,join=True)
+    features=check_features(libuv=a.require_libuv, attention_backends=a.attention_backends)
+    mp.spawn(worker,args=(2,str(out),a.expected,a.torch_root,a.arch),nprocs=2,join=True)
     ranks=[json.loads((out/f'rank{i}.result.json').read_text()) for i in range(2)]
-    result={'passed':all(x['passed'] for x in ranks),'control_only':a.control,'torch_version':a.expected,'ranks':ranks,'new_wheel_qualified':not a.control}
+    result={'passed':all(x['passed'] for x in ranks),'control_only':a.control,'torch_version':a.expected,'ranks':ranks,'runtime_features':features,'new_wheel_qualified':not a.control}
     (out/'summary.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2))

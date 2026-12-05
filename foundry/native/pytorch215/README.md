@@ -1,7 +1,7 @@
 # Pinned PyTorch source-wheel builds
 
 `foundry/build.sh --source` is the explicit Vaso source-wheel path for the
-PyTorch 2.15 / CUDA 12.6 / Pascal profile. It preserves the established 2.14
+PyTorch 2.15 / CUDA 12.6 source profiles. It preserves the established 2.14
 Bazel release actions. This path executes PyTorch's PEP517/CMake/Ninja wheel
 build inside Insula with an externally provisioned, sealed developer rootfs;
 it does not claim the existing Bazel dependency graph has been migrated.
@@ -64,3 +64,59 @@ _dump_fr_trace(backend="nccl2"). The legacy _dump_nccl_trace()
 API returns an empty ring in this case. Runtime acceptance requires
 nonempty entries from the correct backend, both GPUs, and actual kernels;
 no old installation or Kineto-only result substitutes for Flight Recorder.
+
+## Hopper performance profile
+
+Select the separate Hopper profile explicitly:
+
+```sh
+foundry/build.sh --source --site /path/to/site.json \
+  --profile foundry/native/pytorch215/profiles/cu126-sm90-perf-r4.json \
+  --jobs 32 build
+```
+
+This profile builds explicit SM90 code and enables bundled FlashAttention,
+memory-efficient SDPA, and TensorPipe with its pinned libuv 1.51.0. The last
+feature supplies the TCPStore backend used by the normal torchrun agent.
+It retains the source-built system NCCL, CUDA 12.6, cuDNN and Kineto inputs.
+Gloo's independent libuv transport option is not needed for TCPStore support.
+
+The archive pin identifies a complete recursive PyTorch v2.15.0 archive:
+upstream commit 31a77fc9c0a7c6fff15a1ff58c743f53b1a9d457 and all pinned
+submodules, including FlashAttention and TensorPipe/libuv. Prepare the
+matching declared archive and developer rootfs before calling the source
+build. This is the focused PEP517/CMake/Ninja route; it does not qualify
+the full canonical Bazel dependency graph. Use a fresh profile/build
+directory when compiler flags change, preserving the prior working wheel.
+
+Qualification passes the profile's architecture to the two-rank worker.
+When enabled in the profile, it additionally requires a libuv TCPStore
+server/client exchange and forced BF16 FlashAttention/memory-efficient
+forward and backward passes. Each fused attention check compares output
+and all three input gradients against math SDPA with relative L2 error
+at most 0.02 and records the actual backend operator plus CUDA kernels.
+Enabling a flag alone does not establish runtime qualification.
+
+For the separately built, pinned Triton 3.9 runtime on an R535 H100 driver,
+both assembler paths must select the captured CUDA 12.6 assembler:
+
+```sh
+export TRITON_PTXAS_PATH=/opt/vaso/cuda/bin/ptxas
+export TRITON_PTXAS_BLACKWELL_PATH=/opt/vaso/cuda/bin/ptxas
+```
+
+This Triton source selects the BLACKWELL-named tool for SM90 too. The
+setting belongs to this tested runtime/driver combination. A libuv-enabled
+wheel uses torchrun without the legacy USE_LIBUV=0 workaround. Keep
+throughput measurement separate from profiler and numerical-reference
+qualification.
+
+The checked-in `runtime_python.sh` entry point captures the measured deployment
+layout: the Torch/Triton wheel target at `/opt/vaso/torch-runtime`, Python build
+dependencies at `/opt/vaso/python-deps`, and the CUDA SDK at `/opt/vaso/cuda`.
+Install it as `/opt/vaso/bin/run-python` while assembling a fresh runtime rootfs.
+It selects both assembler paths, defaults the libuv store to enabled, and
+retains explicitly supplied cache paths and thread counts. Compiler caches
+live in the writable `/project` projection. Supply that projection and the
+normal Insula driver mount; the launcher does not create allocations or
+modify a host driver.
