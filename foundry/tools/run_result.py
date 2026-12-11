@@ -25,7 +25,7 @@ ERROR_RE = re.compile(r"ERROR|error:|FAILED|Traceback")
 SENSITIVE_RE = re.compile(r"(token|password|passwd|secret|credential|key)", re.IGNORECASE)
 CONCRETIZE_SPEC_RE = re.compile(r"failed to concretize `([^`]+)`")
 ENUMERATED_REASON_RE = re.compile(r"^\s*\d+\.\s+(?P<reason>.*\S)\s*$")
-SPACK_ERROR_PREFIX_RE = re.compile(r"^(?:==>\s*)?Error:\s+")
+SOLVE_ERROR_PREFIX_RE = re.compile(r"^(?:==>\s*)?Error:\s+")
 
 
 def _redact_args(args: list[str]) -> list[str]:
@@ -108,7 +108,7 @@ def _clean_spack_reason(line: str) -> str:
     numbered = ENUMERATED_REASON_RE.match(reason)
     if numbered:
         reason = numbered.group("reason")
-    reason = SPACK_ERROR_PREFIX_RE.sub("", reason).strip()
+    reason = SOLVE_ERROR_PREFIX_RE.sub("", reason).strip()
     if reason.endswith(":") and reason.startswith("No version exists "):
         reason = reason[:-1]
     return reason

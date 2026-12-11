@@ -24,8 +24,9 @@ import tarfile
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 GRAPH_PREFIX = "foundry/"
@@ -465,7 +466,7 @@ class InputContentContext:
     ref: str | None = None
     tree: Path | None = None
     output_base: Path | None = None
-    _ref_blob_cache: dict[str, str | None] = field(default_factory=dict)
+    _ref_entries: dict[str, list[str] | None] = field(default_factory=dict)
     _worktree_blob_cache: dict[Path, str | None] = field(default_factory=dict)
     _file_hash_cache: dict[Path, str | None] = field(default_factory=dict)
 
@@ -493,7 +494,10 @@ class InputContentContext:
     def digest_inputs(self, inputs: Iterable[str]) -> tuple[dict[str, str], dict[str, str]]:
         digests: dict[str, str] = {}
         unverified: dict[str, str] = {}
-        for path in sorted(inputs):
+        ordered = sorted(inputs)
+        if self.ref is not None:
+            self._load_ref_entries(p for path in ordered for p in source_repo_candidates(path))
+        for path in ordered:
             digest, reason = self.digest_input(path)
             if digest is not None:
                 digests[path] = digest
@@ -501,35 +505,70 @@ class InputContentContext:
                 unverified[path] = reason or "unverified-content"
         return digests, unverified
 
+    def _load_ref_entries(self, paths: Iterable[str]) -> None:
+        """Batch the requested action inputs, preserving Git modes and exact names.
+
+        Keep ancestors and descendants separate. ls-tree can otherwise expand
+        a requested directory into its children and omit the directory itself.
+        """
+        by_depth: dict[int, list[str]] = {}
+        for path in dict.fromkeys(paths):
+            if path and path not in self._ref_entries:
+                by_depth.setdefault(path.count("/"), []).append(path)
+
+        for group in by_depth.values():
+            start = 0
+            while start < len(group):
+                end, size = start, 0
+                while end < len(group) and size < 64 * 1024:
+                    size += len(os.fsencode(group[end])) + 1
+                    end += 1
+                batch = group[start:end]
+                start = end
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(self.repo_root), "--literal-pathspecs",
+                         "ls-tree", "-z", self.ref, "--", *batch], capture_output=True,
+                    )
+                except OSError:
+                    if len(batch) == 1:
+                        raise
+                    continue
+                if proc.returncode:
+                    # Retry individually at point of use to isolate a bad path.
+                    if len(batch) == 1:
+                        self._ref_entries[batch[0]] = None
+                    continue
+                self._ref_entries.update(dict.fromkeys(batch))
+                for record in proc.stdout.split(b"\0"):
+                    if record:
+                        info, name = record.split(b"\t", 1)
+                        self._ref_entries[os.fsdecode(name)] = info.decode("ascii").split()
+
     def _git_blob_at_ref(self, repo_path: str, seen: frozenset[str] = frozenset()) -> str | None:
         if repo_path in seen:
             raise OSError(f"cyclic source input: {repo_path}")
-        if repo_path not in self._ref_blob_cache:
-            proc = subprocess.run(
-                ["git", "-C", str(self.repo_root), "ls-tree", "-z", self.ref, "--", repo_path],
-                capture_output=True,
-                text=True,
-            )
-            value = None
-            if proc.returncode == 0 and proc.stdout:
-                mode, kind, object_id = proc.stdout.split("\t", 1)[0].split()
-                if mode == "120000":
-                    target = subprocess.run(
-                        ["git", "-C", str(self.repo_root), "cat-file", "blob", object_id],
-                        capture_output=True, text=True, check=True,
-                    ).stdout
-                    referent = os.path.normpath(os.path.join(os.path.dirname(repo_path), target))
-                    if os.path.isabs(referent) or referent.startswith("../"):
-                        raise OSError(f"source input escapes Git snapshot: {repo_path}")
-                    value = self._git_blob_at_ref(referent, seen | {repo_path})
-                    if value is None:
-                        raise OSError(f"missing source input referent: {repo_path}")
-                elif kind == "blob":
-                    value = f"{object_id}:executable={int(mode == '100755')}"
-                else:
-                    raise OSError(f"unsupported source input type: {repo_path}")
-            self._ref_blob_cache[repo_path] = value
-        return self._ref_blob_cache[repo_path]
+        if repo_path not in self._ref_entries:
+            self._load_ref_entries([repo_path])
+        entry = self._ref_entries.get(repo_path)
+        if not entry:
+            return None
+        mode, kind, object_id = entry
+        if kind != "blob":
+            raise OSError(f"unsupported source input type: {repo_path}")
+        if mode != "120000":
+            return f"{object_id}:executable={int(mode == '100755')}"
+        target = subprocess.run(
+            ["git", "-C", str(self.repo_root), "cat-file", "blob", object_id],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        referent = os.path.normpath(os.path.join(os.path.dirname(repo_path), target))
+        if os.path.isabs(referent) or referent.startswith("../"):
+            raise OSError(f"source input escapes Git snapshot: {repo_path}")
+        value = self._git_blob_at_ref(referent, seen | {repo_path})
+        if value is None:
+            raise OSError(f"missing source input referent: {repo_path}")
+        return value
 
     def _worktree_source_path(self, repo_path: str) -> Path | None:
         candidates = [self.repo_root / repo_path]
@@ -660,6 +699,7 @@ def repo_relative(repo_root: Path, path: str | Path) -> str:
     return p.as_posix().lstrip("./")
 
 
+@lru_cache(maxsize=2048)
 def candidate_paths(path: str) -> tuple[str, ...]:
     path = path.strip().lstrip("./")
     values = [path]
@@ -682,23 +722,61 @@ def graph_relative_path(path: str) -> str | None:
     return None
 
 
-def git_blob(repo: Path, ref: str, path: str) -> bytes | None:
-    spec = f":{path}" if ref == ":" else f"{ref}:{path}"
-    proc = subprocess.run(["git", "-C", str(repo), "show", spec], capture_output=True)
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+def comparison_paths(args: argparse.Namespace) -> tuple[list[str], set[str]]:
+    """Resolve graph moves across old and new roots in one Git process.
 
+    Request only changed paths and their possible previous locations. Read
+    blobs one at a time, without caching any mutable state between runs.
+    """
+    paths = changed_paths(args)
+    if not paths:
+        return [], set()
+    unchanged = set()
+    valid_scripts = set()
+    head = "" if args.staged else args.head
+    with subprocess.Popen(
+        ["git", "-C", str(args.repo_root), "cat-file", "--batch"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as proc:
+        def read(ref: str | None, path: str) -> bytes | None:
+            if ref is None:
+                file = args.repo_root / path
+                return file.read_bytes() if file.is_file() else None
+            spec = f"{ref}:{path}"
+            if "\n" in spec:
+                # Old Git versions have no NUL-delimited batch protocol.
+                raw = subprocess.run(["git", "-C", str(args.repo_root), "show", spec], capture_output=True)
+                return raw.stdout if raw.returncode == 0 else None
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(os.fsencode(spec) + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline()
+            if header.endswith(b" missing\n"):
+                return None
+            if not header:
+                raise SystemExit("git cat-file stopped during relocation check")
+            _, kind, size = header.split()
+            data = proc.stdout.read(int(size))
+            if proc.stdout.read(1) != b"\n":
+                raise SystemExit("incomplete git cat-file response")
+            return data if kind == b"blob" else None
 
-def comparison_blob(args: argparse.Namespace, path: str) -> bytes | None:
-    if args.staged:
-        return git_blob(args.repo_root, ":", path)
-    if args.head:
-        return git_blob(args.repo_root, args.head, path)
-    worktree_path = args.repo_root / path
-    if not worktree_path.is_file():
-        return None
-    return worktree_path.read_bytes()
+        for path in paths:
+            rel = graph_relative_path(path)
+            if rel == "run.sh" or path == "scripts/agents/triumvirate-gate.sh":
+                if not valid_relocated_script(args.base, head, path, read):
+                    continue
+                valid_scripts.add(path)
+            if rel is None:
+                continue
+            before = next((b for p in GRAPH_PREFIXES if (b := read(args.base, p + rel)) is not None), None)
+            if before is not None:
+                after = next((b for p in GRAPH_PREFIXES if (b := read(head, p + rel)) is not None), None)
+                if before == after:
+                    unchanged.add(path)
+    if proc.returncode:
+        raise SystemExit("git cat-file failed during relocation check")
+    return [path for path in paths if path not in unchanged], valid_scripts
 
 
 def graph_dir(root: Path) -> Path:
@@ -708,23 +786,6 @@ def graph_dir(root: Path) -> Path:
         if candidate.is_dir():
             return candidate
     return root / GRAPH_PREFIX.rstrip("/")
-
-
-def path_only_graph_root_relocation(args: argparse.Namespace, path: str) -> bool:
-    rel = graph_relative_path(path)
-    if rel is None:
-        return False
-    if rel == "run.sh" and not valid_relocated_script(args, path):
-        return False
-    base_blob = next(
-        (blob for prefix in GRAPH_PREFIXES if (blob := git_blob(args.repo_root, args.base, prefix + rel)) is not None),
-        None,
-    )
-    head_blob = next(
-        (blob for prefix in GRAPH_PREFIXES if (blob := comparison_blob(args, prefix + rel)) is not None),
-        None,
-    )
-    return base_blob is not None and head_blob is not None and base_blob == head_blob
 
 
 def source_repo_candidates(path: str) -> tuple[str, ...]:
@@ -780,270 +841,85 @@ def input_rules(raw: Iterable[object]) -> list[InputRule]:
 
 
 def default_manifest() -> dict[str, object]:
+    def rule(path: str, cause: str, detail: str, *, possible: bool = False) -> dict[str, str]:
+        return {
+            "glob" if "*" in path else "path": path,
+            "cause": cause,
+            "status": "may-rebuild" if possible else "rebuild",
+            "detail": detail,
+        }
+
     common = [
-        {
-            "path": "run.sh",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "release Bazel arguments can reach native action keys",
-        },
-        {
-            "path": "scripts/agents/triumvirate-gate.sh",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "gate wrapper forwards release build settings",
-        },
-        {
-            "path": "scripts/agents/triumvirate-gate-insula.sh",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "gate Bazel arguments can reach native action keys",
-        },
-        {
-            "path": "tools/native_determinism_args.sh",
-            "cause": "other",
-            "status": "may-rebuild",
-            "detail": "per-commit determinism settings currently feed native action keys",
-        },
-        {
-            "path": "native/common/native_action_toolchain.bzl",
-            "cause": "other",
-            "status": "may-rebuild",
-            "detail": "native toolchain helper can change action env, args, and declared inputs",
-        },
-        {
-            "path": "native/common/build_settings.bzl",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "native build settings can change action arguments",
-        },
-        {
-            "glob": "toolchains/**",
-            "cause": "toolchain",
-            "status": "may-rebuild",
-            "detail": "rootfs toolchain identity can reach native action keys",
-        },
-        {
-            "path": "rootfs/cuda_ecosystem.lock.json",
-            "cause": "toolchain",
-            "status": "may-rebuild",
-            "detail": "CUDA/rootfs identity can reach native action keys",
-        },
-        {
-            "glob": "locks/*.lock.json",
-            "cause": "source",
-            "status": "may-rebuild",
-            "detail": "profile locks can change native source or dependency pins",
-        },
+        rule(path, cause, detail, possible=True)
+        for path, cause, detail in (
+            ("run.sh", "flags", "release Bazel arguments can reach native action keys"),
+            ("scripts/agents/triumvirate-gate.sh", "flags", "gate wrapper forwards release build settings"),
+            ("scripts/agents/triumvirate-gate-insula.sh", "flags", "gate Bazel arguments can reach native action keys"),
+            ("tools/native_determinism_args.sh", "other", "per-commit determinism settings currently feed native action keys"),
+            ("native/common/native_action_toolchain.bzl", "other", "native toolchain helper can change action env, args, and declared inputs"),
+            ("native/common/build_settings.bzl", "flags", "native build settings can change action arguments"),
+            ("toolchains/**", "toolchain", "rootfs toolchain identity can reach native action keys"),
+            ("rootfs/cuda_ecosystem.lock.json", "toolchain", "CUDA/rootfs identity can reach native action keys"),
+            ("locks/*.lock.json", "source", "profile locks can change native source or dependency pins"),
+        )
     ]
-    packages: dict[str, dict[str, object]] = {}
+    packages = {}
     for package in PACKAGE_ORDER:
-        package_dir = PACKAGE_DIRS[package]
-        exact_targets = DEFAULT_INSULA_TARGETS[package]
+        root = PACKAGE_DIRS[package]
+        inputs = [
+            rule(f"{root}/BUILD.bazel", "flags", "native action target attributes can change build flags or inputs", possible=True),
+            rule(f"{root}/patches/**", "source", "native source patch content changed"),
+        ]
         packages[package] = {
             "mnemonic": MNEMONIC_BY_PACKAGE[package],
             "host_exact": package in HOST_EXACT_PACKAGES,
             "host_targets": [DEFAULT_HOST_TARGETS[package]] if package in DEFAULT_HOST_TARGETS else [],
-            "insula_targets": [exact_targets],
-            "inputs": [
-                {
-                    "path": f"{package_dir}/BUILD.bazel",
-                    "cause": "flags",
-                    "status": "may-rebuild",
-                    "detail": "native action target attributes can change build flags or inputs",
-                },
-                {
-                    "glob": f"{package_dir}/patches/**",
-                    "cause": "source",
-                    "status": "rebuild",
-                    "detail": "native source patch content changed",
-                },
-            ],
+            "insula_targets": [DEFAULT_INSULA_TARGETS[package]],
+            "inputs": inputs,
         }
-    packages["zlib-ng"]["inputs"].extend([
-        {
-            "path": "native/zlib_ng/zlib_ng_action.bzl",
-            "cause": "other",
-            "status": "rebuild",
-            "detail": "zlib-ng action implementation changed",
-        },
-    ])
-    for package in ("bzip2", "xz", "zstd"):
-        packages[package]["inputs"].extend([
-            {
-                "path": f"native/{package}/{package}_action.bzl",
-                "cause": "flags",
-                "status": "rebuild",
-                "detail": f"{package} action wrapper changed",
-            },
-            {
-                "path": "native/common/committed_plan_prefix.bzl",
-                "cause": "flags",
-                "status": "rebuild",
-                "detail": f"{package} shared committed-plan prefix rule changed",
-            },
-            {
-                "path": "native/common/native_action_inputs.bzl",
-                "cause": "flags",
-                "status": "rebuild",
-                "detail": f"{package} action prefix provider contract changed",
-            },
-            {
-                "path": "native/common/prefix_manifest.py",
-                "cause": "other",
-                "status": "rebuild",
-                "detail": f"{package} action content manifest writer changed",
-            },
-            {
-                "glob": f"plans/torch/*/{package}.plan.json",
-                "cause": "flags",
-                "status": "rebuild",
-                "detail": f"{package} committed plan changed configure/build flags or source identity",
-            },
-        ])
-    packages["pytorch"]["inputs"].extend([
-        {
-            "path": "native/zstd/BUILD.bazel",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "PyTorch consumes the zstd action prefix target",
-        },
-        {
-            "path": "native/zstd/zstd_action.bzl",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "PyTorch consumes the zstd action prefix provider",
-        },
-        {
-            "path": "native/common/committed_plan_prefix.bzl",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "PyTorch consumes zstd built by the shared committed-plan prefix rule",
-        },
-        {
-            "path": "native/common/native_action_inputs.bzl",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "PyTorch resolves zstd through the action prefix provider contract",
-        },
-        {
-            "path": "native/common/prefix_manifest.py",
-            "cause": "other",
-            "status": "rebuild",
-            "detail": "PyTorch consumes the zstd action content manifest",
-        },
-        {
-            "glob": "plans/torch/*/zstd.plan.json",
-            "cause": "source",
-            "status": "rebuild",
-            "detail": "PyTorch consumes the zstd action prefix key",
-        },
-    ])
-    for package in ("pytorch", "jaxlib"):
-        package_dir = PACKAGE_DIRS[package]
-        action_file = f"{package_dir}/{package if package != 'pytorch' else 'pytorch'}_action.bzl"
-        if package == "torchvision":
-            action_file = f"{package_dir}/torchvision_action.bzl"
+        if package == "zlib-ng":
+            inputs.append(rule("native/zlib_ng/zlib_ng_action.bzl", "other", "zlib-ng action implementation changed"))
+            continue
+        if package in ("bzip2", "xz", "zstd"):
+            inputs.extend([
+                rule(f"{root}/{package}_action.bzl", "flags", f"{package} action wrapper changed"),
+                rule("native/common/committed_plan_prefix.bzl", "flags", f"{package} shared committed-plan prefix rule changed"),
+                rule("native/common/native_action_inputs.bzl", "flags", f"{package} action prefix provider contract changed"),
+                rule("native/common/prefix_manifest.py", "other", f"{package} action content manifest writer changed"),
+                rule(f"plans/torch/*/{package}.plan.json", "flags", f"{package} committed plan changed configure/build flags or source identity"),
+            ])
+            continue
+        if package == "pytorch":
+            inputs.extend([
+                rule("native/zstd/BUILD.bazel", "flags", "PyTorch consumes the zstd action prefix target"),
+                rule("native/zstd/zstd_action.bzl", "flags", "PyTorch consumes the zstd action prefix provider"),
+                rule("native/common/committed_plan_prefix.bzl", "flags", "PyTorch consumes zstd built by the shared committed-plan prefix rule"),
+                rule("native/common/native_action_inputs.bzl", "flags", "PyTorch resolves zstd through the action prefix provider contract"),
+                rule("native/common/prefix_manifest.py", "other", "PyTorch consumes the zstd action content manifest"),
+                rule("plans/torch/*/zstd.plan.json", "source", "PyTorch consumes the zstd action prefix key"),
+            ])
+        action = f"{root}/{package}_action.bzl"
+        if package in ("pytorch", "jaxlib"):
+            inputs.extend([
+                rule(f"{root}/action_driver.py", "other", f"{package} native action driver is a declared action tool"),
+                rule(action, "other", f"{package} native action definition changed", possible=True),
+                rule(f"{root}/plan.py", "flags", f"{package} plan can change configure/build flags", possible=True),
+            ])
+        else:
+            name = "Triton" if package == "triton" else package
+            inputs.extend([
+                rule(action, "flags", f"{name} committed-plan action attributes can change native action flags or inputs", possible=True),
+                rule(f"plans/torch/*/{package}.plan.json", "flags", f"{name} committed plan changed configure/build flags"),
+            ])
+        inputs.append(rule(f"{root}/upstream_pins.json", "source", f"{package} upstream source pins changed"))
+        if package == "pytorch":
+            inputs.append(rule(f"{root}/pytorch-v2.14.0-2b3ec348-submodules.json", "source", "PyTorch recursive source manifest changed"))
         elif package == "jaxlib":
-            action_file = f"{package_dir}/jaxlib_action.bzl"
-        packages[package]["inputs"].extend([
-            {
-                "path": f"{package_dir}/action_driver.py",
-                "cause": "other",
-                "status": "rebuild",
-                "detail": f"{package} native action driver is a declared action tool",
-            },
-            {
-                "path": action_file,
-                "cause": "other",
-                "status": "may-rebuild",
-                "detail": f"{package} native action definition changed",
-            },
-            {
-                "path": f"{package_dir}/plan.py",
-                "cause": "flags",
-                "status": "may-rebuild",
-                "detail": f"{package} plan can change configure/build flags",
-            },
-            {
-                "path": f"{package_dir}/upstream_pins.json",
-                "cause": "source",
-                "status": "rebuild",
-                "detail": f"{package} upstream source pins changed",
-            },
-        ])
-    packages["triton"]["inputs"].extend([
-        {
-            "path": "native/triton/triton_action.bzl",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "Triton committed-plan action attributes can change native action flags or inputs",
-        },
-        {
-            "glob": "plans/torch/*/triton.plan.json",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "Triton committed plan changed configure/build flags",
-        },
-        {
-            "path": "native/triton/upstream_pins.json",
-            "cause": "source",
-            "status": "rebuild",
-            "detail": "triton upstream source pins changed",
-        },
-    ])
-    packages["torchvision"]["inputs"].extend([
-        {
-            "path": "native/torchvision/torchvision_action.bzl",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "torchvision committed-plan action attributes can change native action flags or inputs",
-        },
-        {
-            "glob": "plans/torch/*/torchvision.plan.json",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "torchvision committed plan changed configure/build flags",
-        },
-        {
-            "path": "native/torchvision/upstream_pins.json",
-            "cause": "source",
-            "status": "rebuild",
-            "detail": "torchvision upstream source pins changed",
-        },
-    ])
-    packages["torchaudio"]["inputs"].extend([
-        {
-            "path": "native/torchaudio/torchaudio_action.bzl",
-            "cause": "flags",
-            "status": "may-rebuild",
-            "detail": "torchaudio committed-plan action attributes can change native action flags or inputs",
-        },
-        {
-            "glob": "plans/torch/*/torchaudio.plan.json",
-            "cause": "flags",
-            "status": "rebuild",
-            "detail": "torchaudio committed plan changed configure/build flags",
-        },
-        {
-            "path": "native/torchaudio/upstream_pins.json",
-            "cause": "source",
-            "status": "rebuild",
-            "detail": "torchaudio upstream source pins changed",
-        },
-    ])
-    packages["pytorch"]["inputs"].append({
-        "path": "native/pytorch/pytorch-v2.14.0-2b3ec348-submodules.json",
-        "cause": "source",
-        "status": "rebuild",
-        "detail": "PyTorch recursive source manifest changed",
-    })
-    packages["jaxlib"]["inputs"].append({
-        "path": "native/jaxlib/nested_http_archives.json",
-        "cause": "source",
-        "status": "rebuild",
-        "detail": "jaxlib nested Bazel archive pins changed",
-    })
+            inputs.extend([
+                rule(f"{root}/nested_http_archives.json", "source", "jaxlib nested Bazel archive pins changed"),
+                rule(f"{root}/committed_plan_support.py", "source", "jaxlib plan helper is a declared literal input"),
+                rule("plans/jax/*/jaxlib.plan.json", "flags", "jaxlib committed plan changed"),
+            ])
     doc = {
         "schema_version": 1,
         "generated_by": "tools/rebuild_impact.py --refresh-manifest",
@@ -1100,6 +976,9 @@ def top_level_call_blocks(text: str) -> Iterable[tuple[str, str]]:
         yield callee, "\n".join(body)
 
 
+SOURCE_PREFIX_HELPER = "native/common/source_prefix.bzl"
+
+
 def derive_repository_rule_native_graph(graph_root: Path) -> dict[str, object]:
     package_dirs = native_package_dirs(graph_root)
     dir_to_package = {directory.rsplit("/", 1)[-1]: package for package, directory in package_dirs.items()}
@@ -1134,6 +1013,9 @@ def derive_repository_rule_native_graph(graph_root: Path) -> dict[str, object]:
     direct_dependents: dict[str, set[str]] = {package: set() for package in package_dirs}
 
     def add_edges_for_text(package: str, text: str) -> None:
+        # The shared installer is a Starlark dependency, not a native package.
+        if "//native/common:source_prefix.bzl" in text:
+            direct_dependents.setdefault(SOURCE_PREFIX_HELPER, set()).add(package)
         for repo in NATIVE_REPO_LABEL_RE.findall(text):
             dependency = repo_to_package.get(repo)
             if dependency is None or dependency == package:
@@ -1231,12 +1113,7 @@ KEY_SNAPSHOT_CAUSES = {
 
 
 def merge_plan_key_inputs(doc: dict[str, object], keys_path: Path) -> None:
-    """Every input recorded in plans/keys.json is a definite rebuild input.
-
-    native-inputs.json is refreshed by hand and went stale as packages moved onto the
-    plan executor (plan_executor.py was missing for every package, 2026-10-07). keys.json
-    is kept exact by the standing key-snapshot check, so it is the authoritative list.
-    """
+    """Supplement manifest rules when an older snapshot still lists action inputs."""
     if not keys_path.is_file():
         return
     try:
@@ -1360,7 +1237,7 @@ def changed_diff(args: argparse.Namespace, paths: list[str]) -> str:
     return git(repo, "diff", "--find-renames=20%", "--unified=0", args.base, *selector)
 
 
-def changed_lines_by_path(diff_text: str, *, keep_sign: bool = False) -> dict[str, list[str]]:
+def changed_lines_by_path(diff_text: str) -> dict[str, list[str]]:
     current = ""
     lines: dict[str, list[str]] = {}
     for line in diff_text.splitlines():
@@ -1378,7 +1255,7 @@ def changed_lines_by_path(diff_text: str, *, keep_sign: bool = False) -> dict[st
             continue
         if not (line.startswith("+") or line.startswith("-")):
             continue
-        lines.setdefault(current, []).append(line if keep_sign else line[1:])
+        lines.setdefault(current, []).append(line)
     return lines
 
 
@@ -1409,21 +1286,22 @@ def host_gate_copyback_only_script_change(path: str, changed_by_path: dict[str, 
     )
 
 
-def valid_relocated_script(args: argparse.Namespace, path: str) -> bool:
+def valid_relocated_script(
+    base: str, head: str | None, path: str, read: Callable[[str | None, str], bytes | None],
+) -> bool:
     """Exempt only supported files whose final root is correct for that file."""
     is_graph_run = path in {prefix + "run.sh" for prefix in GRAPH_PREFIXES}
-    if not is_graph_run and path != "scripts/agents/triumvirate-gate.sh":
-        return False
-    final = comparison_blob(args, path)
     if is_graph_run:
         locations = [prefix + "run.sh" for prefix in reversed(GRAPH_PREFIXES)]
-        origins = [location for location in locations if git_blob(args.repo_root, args.base, location) is not None]
-        destinations = [(location, blob) for location in locations if (blob := comparison_blob(args, location)) is not None]
+        origins = [location for location in locations if read(base, location) is not None]
+        destinations = [(location, blob) for location in locations if (blob := read(head, location)) is not None]
         if len(origins) != 1 or len(destinations) != 1:
             return False
         destination, final = destinations[0]
         if destination == locations[0] or locations.index(destination) < locations.index(origins[0]):
             return False
+    else:
+        final = read(head, path)
     if final is None:
         return False
     lines = [line.strip() for line in final.decode("utf-8").splitlines()]
@@ -1431,39 +1309,30 @@ def valid_relocated_script(args: argparse.Namespace, path: str) -> bool:
         return [line for line in lines if line.startswith("REPO_ROOT=")] == [
             'REPO_ROOT="$(cd "$EXP_DIR/.." && pwd)"',
         ]
-    if path == "scripts/agents/triumvirate-gate.sh":
-        before = git_blob(args.repo_root, args.base, path)
-        if before is None:
-            return False
-        locations = ['EXP_DIR="$ROOT/' + prefix.rstrip("/") + '"' for prefix in reversed(GRAPH_PREFIXES)]
-        old = [line.strip() for line in before.decode("utf-8").splitlines() if line.strip().startswith("EXP_DIR=")]
-        new = [line for line in lines if line.startswith("EXP_DIR=")]
-        return len(old) == len(new) == 1 and old[0] in locations and new[0] in locations and locations.index(old[0]) < locations.index(new[0])
-    return False
-
-
-def graph_root_relocation_only_script_change(path: str, changed_by_path: dict[str, list[str]], args: argparse.Namespace) -> bool:
-    if not valid_relocated_script(args, path):
+    before = read(base, path)
+    if before is None:
         return False
-    lines = [line.strip() for line in changed_lines_for_path(path, changed_by_path)]
-    allowed = GRAPH_GATE_ROOT_RELOCATION_ALLOWED_LINES if path == "scripts/agents/triumvirate-gate.sh" else GRAPH_RUN_ROOT_RELOCATION_ALLOWED_LINES
+    locations = ['EXP_DIR="$ROOT/' + prefix.rstrip("/") + '"' for prefix in reversed(GRAPH_PREFIXES)]
+    old = [line.strip() for line in before.decode("utf-8").splitlines() if line.strip().startswith("EXP_DIR=")]
+    new = [line for line in lines if line.startswith("EXP_DIR=")]
     return (
-        bool(lines)
-        and any(GRAPH_ROOT_RELOCATION_DISTINCTIVE_LINE_RE.match(line) for line in lines)
-        and all(line in allowed for line in lines)
+        len(old) == len(new) == 1 and old[0] in locations and new[0] in locations
+        and locations.index(old[0]) < locations.index(new[0])
     )
 
 
-def third_party_mount_only_script_change(path: str, changed_by_path: dict[str, list[str]], args: argparse.Namespace) -> bool:
-    if path not in {prefix + "run.sh" for prefix in GRAPH_PREFIXES} or not valid_relocated_script(args, path):
-        return False
+def relocation_only_script_change(path: str, changed_by_path: dict[str, list[str]]) -> bool:
     lines = [line.strip() for line in changed_lines_for_path(path, changed_by_path)]
-    # The same commit range may also carry the graph-root relocation lines.
-    allowed = THIRD_PARTY_MOUNT_ALLOWED_LINES | GRAPH_RUN_ROOT_RELOCATION_ALLOWED_LINES
-    return (
-        bool(lines)
-        and any(line in THIRD_PARTY_MOUNT_ALLOWED_LINES for line in lines)
-        and all(line in allowed for line in lines)
+    gate = path == "scripts/agents/triumvirate-gate.sh"
+    allowed = GRAPH_GATE_ROOT_RELOCATION_ALLOWED_LINES if gate else GRAPH_RUN_ROOT_RELOCATION_ALLOWED_LINES
+    if all(line in allowed for line in lines) and any(
+        GRAPH_ROOT_RELOCATION_DISTINCTIVE_LINE_RE.match(line) for line in lines
+    ):
+        return True
+    # A mount update can accompany a graph-root relocation.
+    combined = THIRD_PARTY_MOUNT_ALLOWED_LINES | GRAPH_RUN_ROOT_RELOCATION_ALLOWED_LINES
+    return not gate and all(line in combined for line in lines) and any(
+        line in THIRD_PARTY_MOUNT_ALLOWED_LINES for line in lines
     )
 
 
@@ -1628,10 +1497,14 @@ def add_repository_rule_native_impacts(
     *,
     path: str,
 ) -> None:
-    package = repository_rule_native_definition_package(manifest, path)
-    if package is None:
-        return
-    affected = [package, *transitive_native_dependents(manifest, package)]
+    if SOURCE_PREFIX_HELPER in candidate_paths(path):
+        package = SOURCE_PREFIX_HELPER
+        affected = transitive_native_dependents(manifest, package)
+    else:
+        package = repository_rule_native_definition_package(manifest, path)
+        if package is None:
+            return
+        affected = [package, *transitive_native_dependents(manifest, package)]
     for affected_package in affected:
         if affected_package not in results:
             results[affected_package] = PackageResult(
@@ -1707,23 +1580,20 @@ def dev_module_leaf_action_archive_packages(lines: list[str]) -> set[str] | None
     return packages or None
 
 
-def scan_diff_hazards(diff_text: str, results: dict[str, PackageResult], manifest: dict[str, object]) -> None:
-    changed_by_path = changed_lines_by_path(diff_text)
-    signed_by_path = changed_lines_by_path(diff_text, keep_sign=True)
-    action_archive_dev_module_paths: set[str] = set()
-    for path, lines in changed_by_path.items():
-        if native_prefix_cquery_only_change(path, changed_by_path):
-            continue
-        if host_gate_copyback_only_script_change(path, changed_by_path):
-            continue
-        if graph_capture_path_relocation_only_script_change(path, signed_by_path):
-            continue
+def scan_diff_hazards(
+    signed_by_path: dict[str, list[str]],
+    results: dict[str, PackageResult],
+    manifest: dict[str, object],
+) -> None:
+    # Keep archive causes first in the report, independent of Git's ordering.
+    archives = set()
+    for path, lines in signed_by_path.items():
         if not dev_module_file(path):
             continue
-        packages = dev_module_leaf_action_archive_packages(lines)
+        packages = dev_module_leaf_action_archive_packages([line[1:] for line in lines])
         if packages is None:
             continue
-        action_archive_dev_module_paths.add(path)
+        archives.add(path)
         for package in packages:
             results[package].add(
                 path=path,
@@ -1739,120 +1609,88 @@ def scan_diff_hazards(diff_text: str, results: dict[str, PackageResult], manifes
                     status="rebuild",
                 )
 
-    current = ""
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4:
-                current = parts[3][2:] if parts[3].startswith("b/") else parts[3]
+    for path, lines in signed_by_path.items():
+        if path in archives:
             continue
-        if line.startswith("+++ "):
-            path = line[4:].strip()
-            if path.startswith("b/"):
-                current = path[2:]
+        gate = run_or_gate_script(path)
+        determinism = gate or bool(set(candidate_paths(path)) & {
+            "tools/native_determinism_args.sh", "native/common/native_action_toolchain.bzl",
+        })
+        dev = dev_module_file(path)
+        build = starlark_or_build_file(path)
+        if not (determinism or build or dev):
             continue
-        if not current or line.startswith(("+++", "---")):
-            continue
-        if not (line.startswith("+") or line.startswith("-")):
-            continue
-        changed = line[1:]
-        if native_prefix_cquery_only_change(current, changed_by_path):
-            continue
-        if host_gate_copyback_only_script_change(current, changed_by_path):
-            continue
-        if graph_capture_path_relocation_only_script_change(current, signed_by_path):
-            continue
-        if dev_module_file(current) and current in action_archive_dev_module_paths:
-            continue
-        if dev_module_file(current) and not changed.lstrip().startswith("#") and BZLMOD_SOURCE_REPO_RE.search(changed):
-            add_generated_prefix_manifest_hazard(results, path=current)
-        if run_or_gate_script(current) and ENV_FLAG_RE.search(changed):
-            add_common_hazard(
-                results,
-                path=current,
-                cause="other",
-                detail=f"Bazel environment option changed: {ENV_FLAG_RE.search(changed).group(0)}",
-            )
-        if PER_COMMIT_RE.search(changed) and any(
-            candidate in {
-                "tools/native_determinism_args.sh",
-                "native/common/native_action_toolchain.bzl",
-                "run.sh",
-                "scripts/agents/triumvirate-gate-insula.sh",
-                "scripts/agents/triumvirate-gate.sh",
-            }
-            for candidate in candidate_paths(current)
-        ):
-            add_common_hazard(
-                results,
-                path=current,
-                cause="other",
-                detail="per-commit determinism input changed: seed/source date/git sha",
-            )
-        if line.startswith("+") and starlark_or_build_file(current) and "use_default_shell_env" in changed and "True" in changed:
-            package = package_for_changed_path(current, manifest)
-            if package is None:
+        for line in lines:
+            changed = line[1:]
+            if dev and not changed.lstrip().startswith("#") and BZLMOD_SOURCE_REPO_RE.search(changed):
+                add_generated_prefix_manifest_hazard(results, path=path)
+            if gate and (flag := ENV_FLAG_RE.search(changed)):
                 add_common_hazard(
-                    results,
-                    path=current,
-                    cause="other",
-                    detail="new use_default_shell_env=True can admit ambient action_env into native keys",
+                    results, path=path, cause="other",
+                    detail=f"Bazel environment option changed: {flag.group(0)}",
                 )
-            else:
-                results[package].add(
-                    path=current,
-                    cause="other",
-                    detail="new use_default_shell_env=True can admit ambient action_env into native keys",
-                    status="may-rebuild",
+            if determinism and PER_COMMIT_RE.search(changed):
+                add_common_hazard(
+                    results, path=path, cause="other",
+                    detail="per-commit determinism input changed: seed/source date/git sha",
                 )
+            if build and line.startswith("+") and "use_default_shell_env" in changed and "True" in changed:
+                package = package_for_changed_path(path, manifest)
+                detail = "new use_default_shell_env=True can admit ambient action_env into native keys"
+                if package is None:
+                    add_common_hazard(results, path=path, cause="other", detail=detail)
+                else:
+                    results[package].add(path=path, cause="other", detail=detail, status="may-rebuild")
 
 
 def fast_impact(args: argparse.Namespace, manifest: dict[str, object]) -> dict[str, object]:
-    paths = [path for path in changed_paths(args) if not path_only_graph_root_relocation(args, path)]
-    diff_text = changed_diff(args, paths) if paths else ""
-    changed_by_path = changed_lines_by_path(diff_text)
-    signed_by_path = changed_lines_by_path(diff_text, keep_sign=True)
+    paths, valid_scripts = comparison_paths(args)
+    signed = changed_lines_by_path(changed_diff(args, paths)) if paths else {}
+    changed = {path: [line[1:] for line in lines] for path, lines in signed.items()}
     results = {
-        package: PackageResult(
-            package=package,
-            mnemonic=package_mnemonic(manifest, package),
-        )
+        package: PackageResult(package=package, mnemonic=package_mnemonic(manifest, package))
         for package in manifest_package_order(manifest)
     }
-    for path in paths:
-        if native_prefix_cquery_only_change(path, changed_by_path):
+    common = input_rules(_as_list(manifest.get("common_inputs")))
+    specific = {
+        name: input_rules(_as_list(package_manifest(manifest, name).get("inputs")))
+        for name in results
+    }
+    # Retain every changed path in the report. Only match rules against
+    # possible input roots. A leading wildcard leaves all roots eligible.
+    roots = {directory.partition("/")[0] for directory in manifest_package_dirs(manifest).values()}
+    for rules in (common, *specific.values()):
+        for rule in rules:
+            pattern = (rule.path or rule.glob or "").strip().lstrip("./")
+            roots.add(re.split(r"[/\[*?]", pattern, maxsplit=1)[0])
+    prefixes = tuple(roots)
+    relevant = [path for path in paths if any(p.startswith(prefixes) for p in candidate_paths(path))]
+    exempt = {
+        path for path in set(relevant).union(changed)
+        if native_prefix_cquery_only_change(path, changed)
+        or host_gate_copyback_only_script_change(path, changed)
+        or graph_capture_path_relocation_only_script_change(path, signed)
+    }
+    for path in relevant:
+        if path in exempt or (path in valid_scripts and relocation_only_script_change(path, changed)):
             continue
-        if host_gate_copyback_only_script_change(path, changed_by_path):
-            continue
-        if graph_root_relocation_only_script_change(path, changed_by_path, args):
-            continue
-        if third_party_mount_only_script_change(path, changed_by_path, args):
-            continue
-        if graph_capture_path_relocation_only_script_change(path, signed_by_path):
-            continue
-        for package, result in results.items():
-            for rule in rules_for_package(manifest, package):
+        if not (
+            estate_only_script_change(path, changed)
+            or disk_cache_gc_only_script_change(path, changed)
+            or coreutils_offline_fetch_only_script_change(path, changed)
+            or leaf_action_offline_fetch_only_script_change(path, changed)
+            or consumer_conformance_gate_only_script_change(path, changed)
+        ):
+            for rule in common:
                 if path_matches(rule, path):
-                    if graph_root_relocation_only_script_change(path, changed_by_path, args):
-                        continue
-                    if third_party_mount_only_script_change(path, changed_by_path, args):
-                        continue
-                    if graph_capture_path_relocation_only_script_change(path, signed_by_path):
-                        continue
-                    if estate_only_script_change(path, changed_by_path) and run_or_gate_script(path):
-                        continue
-                    if disk_cache_gc_only_script_change(path, changed_by_path):
-                        continue
-                    if coreutils_offline_fetch_only_script_change(path, changed_by_path):
-                        continue
-                    if leaf_action_offline_fetch_only_script_change(path, changed_by_path):
-                        continue
-                    if consumer_conformance_gate_only_script_change(path, changed_by_path):
-                        continue
-                    result.add(path=path, cause=rule.cause, detail=rule.detail, status=rule.status)
+                    for result in results.values():
+                        result.add(path=path, cause=rule.cause, detail=rule.detail, status=rule.status)
+            for package, rules in specific.items():
+                for rule in rules:
+                    if path_matches(rule, path):
+                        results[package].add(path=path, cause=rule.cause, detail=rule.detail, status=rule.status)
         add_repository_rule_native_impacts(manifest, results, path=path)
-    if paths:
-        scan_diff_hazards(diff_text, results, manifest)
+    scan_diff_hazards({p: lines for p, lines in signed.items() if p not in exempt}, results, manifest)
     return make_report("fast", results, changed_paths=paths, base=args.base, head=head_label(args))
 
 

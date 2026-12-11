@@ -34,6 +34,38 @@ def artifact_size_mismatches(artifacts: list[dict[str, Any]]) -> list[str]:
     return mismatches
 
 
+def check_wheel_files(artifacts: list[dict[str, Any]], base: Path) -> list[Path]:
+    """Check the recorded sizes and ZIP directory without reading wheel payloads."""
+    import zipfile
+
+    paths = []
+    for artifact in artifacts:
+        if not isinstance(artifact.get("path"), str):
+            raise ValueError("missing release wheel path")
+        path = Path(artifact["path"])
+        if (
+            not path.is_relative_to(base / "execroot/_main")
+            or ".." in path.parts
+            or path.suffix != ".whl"
+            or not path.resolve().is_relative_to(base.resolve())
+        ):
+            raise ValueError(f"invalid release wheel location: {path}")
+        if type(artifact.get("size_bytes")) is not int:
+            raise ValueError(f"missing recorded wheel size: {path}")
+        paths.append(path)
+    changed = artifact_size_mismatches(artifacts)
+    if changed:
+        raise ValueError("wheel size changed: " + ", ".join(changed))
+    for path in paths:
+        try:
+            with zipfile.ZipFile(path) as wheel:
+                if not any(name.endswith(".dist-info/WHEEL") for name in wheel.namelist()):
+                    raise ValueError(f"missing .dist-info/WHEEL in {path}")
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"invalid wheel ZIP: {path}") from exc
+    return paths
+
+
 def missing_wheel_targets(
     artifacts: list[dict[str, Any]], output_base: Path, targets: list[str]
 ) -> list[str]:

@@ -350,6 +350,35 @@ class BuildSessionTest(unittest.TestCase):
                     else:
                         self.assertNotIn("artifacts", finished[0])
 
+    def test_archive_build_reports_the_missing_git_checkout(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(root.parent)}):
+                with self.assertRaisesRegex(RuntimeError, "Run from a Git checkout"):
+                    b.source_identity(root)
+
+    def test_source_identity_scopes_local_evidence_to_checkout_root(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            session = self.make_session(Path(directory))
+            evidence = session.root / ".scratch/attempt/report.json"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text("first")
+            session.check_source()
+            evidence.write_text("second")
+            session.check_source()
+            nested = session.root / "src/.scratch/new.py"
+            nested.parent.mkdir(parents=True)
+            nested.touch()
+            with self.assertRaisesRegex(RuntimeError, "checkout changed"):
+                session.check_source()
+            nested.unlink()
+            session.check_source()
+            subprocess.run(["git", "add", str(evidence)], cwd=session.root, check=True)
+            tracked = b.source_identity(session.root)
+            self.assertNotEqual(tracked, session.identity)
+            evidence.write_text("third")
+            self.assertNotEqual(tracked, b.source_identity(session.root))
+
     def test_source_edits_are_detected(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
             root = Path(directory) / "repo"
@@ -358,6 +387,17 @@ class BuildSessionTest(unittest.TestCase):
             path.write_text("before")
             r = b.BuildSession(root, root.parent / (root.name + "-estate"), [], [], {})
             r.check_source()
+            original_mode = path.stat().st_mode
+            path.chmod(original_mode ^ 0o040)
+            with self.assertRaisesRegex(RuntimeError, "checkout changed"):
+                r.check_source()
+            path.chmod(original_mode)
+            r.check_source()
+            path.unlink()
+            path.symlink_to("before")
+            with self.assertRaisesRegex(RuntimeError, "checkout changed"):
+                r.check_source()
+            path.unlink()
             path.write_text("after")
             with self.assertRaisesRegex(RuntimeError, "checkout changed"):
                 r.check_source()

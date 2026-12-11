@@ -59,6 +59,13 @@ class BuildInputsTest(unittest.TestCase):
             any(a.owner in {"tla2tools", "lean_dist", "llvm_native"} for a in assets)
         )
 
+    def test_release_preparation_includes_runtime_only_sources(self):
+        root = HERE.parents[1]
+        torch = {a.owner for a in b.selected_assets(root, ["torch"])}
+        jax = {a.owner for a in b.selected_assets(root, ["jax"])}
+        self.assertTrue({"py_jinja2_native", "py_fsspec_native", "py_sympy_native", "py_mpmath_native", "py_markupsafe_native"} <= torch)
+        self.assertTrue({"py_scipy_native", "py_opt_einsum_native", "py_gast_native", "py_beniget_native"} <= jax)
+
     def test_patch_arrays_are_individual_pinned_resources(self):
         assets = b.repo_assets(
             "patches",

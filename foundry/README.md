@@ -1,5 +1,8 @@
 # Foundry
 
+Run `foundry/build.sh --explain` from the repository root for a read-only
+build preview, or see the [first build](../docs/first-build.md).
+
 Hermetic Bazel builds of PyTorch, JAX, Triton, and dependencies inside insula.
 
 - [Unattended build variants](../docs/foundry.md#build-variants-unattended)

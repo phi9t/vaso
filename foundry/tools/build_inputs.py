@@ -9,8 +9,8 @@ fetches from the network. The build workflow owns acquisition and its evidence.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,7 +19,10 @@ from urllib.parse import urlparse
 
 from bcr_mirror import (
     archive_store_path,
+    cache_file,
+    cache_markers,
     copy_verified_archive,
+    digest,
     load_manifest,
     seed_repository_cache,
 )
@@ -29,14 +32,6 @@ from native_source_versions import module_text_with_includes
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 REPO = re.compile(r"@([A-Za-z0-9_.+-]+)//")
 RULES_PYTHON_PLATFORM = "x86_64-unknown-linux-gnu"
-
-
-def digest(path: Path) -> str:
-    result = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            result.update(chunk)
-    return result.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -51,6 +46,10 @@ class Asset:
     sha256: str
     urls: tuple[str, ...]
     filename: str | None = None  # Nested JAX inputs also need a distdir filename.
+
+    @property
+    def canonical_ids(self) -> tuple[str, ...]:
+        return (*self.urls, " ".join(self.urls))
 
     def __post_init__(self):
         if not isinstance(self.sha256, str) or not SHA.fullmatch(self.sha256):
@@ -126,9 +125,9 @@ def repo_assets(name: str, attrs: dict) -> list[Asset]:
     return result
 
 
-def literal_assignment(text: str, name: str):
+def literal_assignment(module: ast.Module, name: str):
     """Read one literal top-level assignment from Python-compatible Starlark."""
-    for stmt in ast.parse(text).body:
+    for stmt in module.body:
         if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
             continue
         target = stmt.targets[0]
@@ -166,9 +165,10 @@ def rules_python_default(module_text: str) -> str:
 def rules_python_asset(module_text: str, versions_text: str) -> Asset:
     """Resolve rules_python's default Linux interpreter archive from its source."""
     minor = rules_python_default(module_text)
-    mapping = literal_assignment(versions_text, "MINOR_MAPPING")
-    versions = literal_assignment(versions_text, "TOOL_VERSIONS")
-    base_url = literal_assignment(versions_text, "DEFAULT_RELEASE_BASE_URL")
+    versions_module = ast.parse(versions_text)
+    mapping = literal_assignment(versions_module, "MINOR_MAPPING")
+    versions = literal_assignment(versions_module, "TOOL_VERSIONS")
+    base_url = literal_assignment(versions_module, "DEFAULT_RELEASE_BASE_URL")
     try:
         version = mapping[minor]
         release = versions[version]
@@ -258,9 +258,7 @@ def rules_python_asset_from_mirror(repo_root: Path, estate: Path) -> Asset:
 
 def jax_cccl_asset(repo_root: Path) -> Asset:
     """Read the separately cached CCCL source pin required by JAX preparation."""
-    support = (
-        repo_root / "foundry/native/jaxlib/committed_plan_support.py"
-    ).read_text()
+    support = ast.parse((repo_root / "foundry/native/jaxlib/committed_plan_support.py").read_text())
     sha256 = literal_assignment(support, "JAX_LOCAL_CCCL_ARCHIVE_SHA256")
     filename = (
         literal_assignment(support, "JAX_LOCAL_CCCL_ARCHIVE_STRIP_PREFIX") + ".tar.gz"
@@ -281,6 +279,12 @@ def selected_assets(repo_root: Path, profiles: list[str]) -> list[Asset]:
             for path in (foundry / "native" / package).iterdir():
                 if path.name == "BUILD.bazel" or path.suffix == ".bzl":
                     pending.extend(REPO.findall(path.read_text()))
+    # Offline preparation must cover release installation as well as framework builds.
+    # Read the existing runtime targets rather than maintaining another package list.
+    runtime_targets = repo_declarations((foundry / "native/common/BUILD.bazel").read_text())
+    for profile in profiles:
+        target = runtime_targets[f"{profile}_runtime_release_wheelhouse"]
+        pending.extend(REPO.findall(repr(target)))
     visited = set()
     assets = []
     while pending:
@@ -318,6 +322,29 @@ def selected_assets(repo_root: Path, profiles: list[str]) -> list[Asset]:
     return list(dict.fromkeys(assets))
 
 
+def plan_mirrors(
+    repo_root: Path, lines: list[str], profiles: list[str]
+) -> dict[str, list[str]]:
+    """Index main archive mirrors from only the selected native plans by digest."""
+    mirrors: dict[str, list[str]] = {}
+    for line in lines:
+        for profile in profiles:
+            for package in PACKAGES[profile]:
+                path = repo_root / "foundry/plans" / profile / line / f"{package}.plan.json"
+                sources = json.loads(path.read_text()).get("sources")
+                if not isinstance(sources, list) or not sources or not isinstance(sources[0], dict):
+                    raise ValueError(f"missing main source in {path}")
+                source = sources[0]
+                sha = source.get("sha256")
+                if not isinstance(sha, str) or not SHA.fullmatch(sha):
+                    raise ValueError(f"invalid main source digest in {path}")
+                urls = source.get("urls", [])
+                if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+                    raise ValueError(f"invalid main source URLs in {path}")
+                mirrors.setdefault(sha, []).extend(urls)
+    return mirrors
+
+
 class InputStore:
     """Copy verified source blobs into one estate, optionally reading a seed.
 
@@ -330,34 +357,38 @@ class InputStore:
         self.estate = estate
         self.seed_estate = seed_estate.expanduser().resolve() if seed_estate else None
 
-    def find(self, asset: Asset) -> Path | None:
-        cache_rel = (
-            Path("vaso/cache/bazel/repository-cache/content_addressable/sha256")
-            / asset.sha256
-            / "file"
-        )
-        estates = [self.estate, *([self.seed_estate] if self.seed_estate else [])]
-        candidates = [estate / cache_rel for estate in estates]
-        # Acquisition publishes only a hash-verified complete download here.
-        # Recheck its bytes on lookup; a failed cache install must not force a
-        # repeat network fetch. Attempt-specific .part files are never inputs.
-        candidates.extend(
-            estate / "vaso/cache/build-inputs" / asset.sha256 for estate in estates
-        )
+    def _candidates(self, asset: Asset) -> Iterator[Path]:
+        estates = [self.estate, self.seed_estate] if self.seed_estate else [self.estate]
+        for estate in estates:
+            yield cache_file(estate / "vaso/cache/bazel/repository-cache", asset.sha256)
+        for estate in estates:
+            yield estate / "vaso/cache/build-inputs" / asset.sha256
         filenames = {Path(urlparse(url).path).name for url in asset.urls}
         if asset.filename:
             filenames.add(asset.filename)
         for estate in estates:
             for sub in ("native", "pytorch", "triton", "jax", "bazel"):
-                candidates.extend(
-                    estate / "sources" / sub / "distdir" / name
-                    for name in filenames
-                    if name
-                )
-        for candidate in candidates:
-            if candidate.is_file() and digest(candidate) == asset.sha256:
-                return candidate
+                for name in filenames:
+                    if name:
+                        yield estate / "sources" / sub / "distdir" / name
+
+    def find(self, asset: Asset) -> Path | None:
+        for path in self._candidates(asset):
+            if path.is_file() and digest(path) == asset.sha256:
+                return path
         return None
+
+    def installed(self, asset: Asset, verified: Path) -> bool:
+        """A verified local cache hit needs no admission if all outputs exist."""
+        cached = cache_file(self.estate / "vaso/cache/bazel/repository-cache", asset.sha256)
+        if cached != verified:
+            return False
+        if not all(p.is_file() for p in cache_markers(cached, asset.canonical_ids)):
+            return False
+        if asset.filename:
+            wheel = self.estate / "sources/jax/distdir" / asset.filename
+            return wheel.is_file() and digest(wheel) == asset.sha256
+        return True
 
     def install(self, asset: Asset, source: Path) -> None:
         cache = self.estate / "vaso/cache/bazel/repository-cache"
@@ -365,7 +396,7 @@ class InputStore:
             cache,
             source,
             asset.sha256,
-            canonical_ids=(*asset.urls, " ".join(asset.urls)),
+            canonical_ids=asset.canonical_ids,
         )
         if asset.filename:
             dest = self.estate / "sources/jax/distdir" / asset.filename

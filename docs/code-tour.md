@@ -1,14 +1,108 @@
 # A guided tour of the code
 
-Start with the operation you want to understand. Vaso has two product modules:
-**insula** constructs a process filesystem and runs a command in it; **Foundry**
-chooses and builds native packages inside that filesystem. Host orchestration
-selects paths and records results. Build tools and dependencies resolve inside
-the insula rootfs.
+Use this page with the [first build](first-build.md). The first exercise
+requires only the checkout. For a general-purpose Linux command, jump to
+[Insula execution](#follow-a-generic-command). For filesystem construction,
+see [rootfs preparation](#follow-rootfs-preparation-and-restore).
 
-For commands to run, use the [operator guide](operator-guide.md). This tour
-connects those commands to their implementation. The [architecture](architecture.md)
-defines module contracts; the [glossary](../GLOSSARY.md) defines the terms.
+## Follow one build
+
+```bash
+foundry/build.sh --line cu129 --profile torch --explain
+```
+
+Find `//native/pytorch:pytorch_release_wheel` in the output. Read the label
+relative to [Foundry's Bazel module](../foundry/MODULE.bazel). The part before
+the colon is the package directory. The part after it names a target in that
+directory's [BUILD.bazel](../foundry/native/pytorch/BUILD.bazel).
+
+### From a target to one wheel
+
+1. Find `name = "pytorch_release_wheel"`. The
+   [release rule](../foundry/native/common/release_wheel_action.bzl) consumes
+   `:pytorch_action`. Packaging has a different owner from compilation.
+2. Follow `:pytorch_action` in the same file. Its declared inputs include the
+   recursive source archive, submodule manifest, dependency prefixes and
+   rootfs identity. The CUDA line selects a
+   [12.9 plan](../foundry/plans/torch/cu129/pytorch.plan.json) or
+   [13.0 plan](../foundry/plans/torch/cu130/pytorch.plan.json).
+3. Read `sources`, `deps` and `toolchain` first. Then follow `configure`,
+   `build`, `install` and `outputs`. The
+   [action rule](../foundry/native/pytorch/pytorch_action.bzl) connects this
+   data to the [driver](../foundry/native/pytorch/action_driver.py).
+   [Plan generation](../foundry/tools/gen_plans.py) is a maintainer task.
+   An ordinary build consumes the committed plan.
+
+```mermaid
+flowchart TD
+    Flags["cu129 and torch"] --> Target["pytorch_release_wheel"]
+    Flags --> Plan["cu129 PyTorch plan"]
+    Plan --> Action["pytorch_action"]
+    Source["Recursive archive and manifest"] --> Action
+    Deps["Native dependency outputs"] --> Action
+    Action --> Prefix["Installed package prefix"]
+    Prefix --> Target
+    Target --> Inspect["Check the reported wheel on disk"]
+```
+
+### From the shell to Bazel
+
+The preview stops after selection. The real run also prepares storage, checks
+the host, verifies archives and executes the graph. Compare the same selection
+with `--prepare-only --explain` to see where preparation ends.
+
+1. [build.sh](../foundry/build.sh) forwards arguments to
+   [build_variants.py](../foundry/tools/build_variants.py). Start at `Runner.execute`:
+   preflight, prepare inputs, then build each requested line/profile in order.
+   `main` validates arguments and reports setup errors. `_run` handles status
+   inspection, the estate lock, and the run lifecycle.
+   Preflight records estate materialization, then insula's doctor checks rootfs
+   line/lock identity and execution readiness before installed-tool verification.
+   The doctor owns those rootfs checks; the runner preserves its log and failure
+   status instead of implementing a second manifest check.
+2. [build_inputs.py](../foundry/tools/build_inputs.py) reads pinned source
+   declarations, including nested JAX inputs and the Python runtime selected by
+   the pinned Bazel module. `Asset` validates hashes, URL lists, and optional
+   distdir filenames. `InputStore` finds and installs verified bytes through
+   [bcr_mirror.py](../foundry/tools/bcr_mirror.py), which checks copied bytes
+   before atomically installing them. When a Bazel URL is a placeholder,
+   `plan_mirrors` looks up the selected plan's upstream URL by digest.
+   `fetch_urls` applies the same HTTPS policy to the preview and the build.
+   With `--fetch`, `require_inputs` checks locally required archives before
+   downloading modules. Compilation always runs offline.
+3. [build_session.py](../foundry/tools/build_session.py) runs each command with
+   closed stdin and an inherited estate lock. It checks for checkout edits,
+   records progress, forwards cancellation, and cleans up failed execution.
+   Its `variant` context records start and terminal states, timing, events, and
+   the last stage log. The runner validates wheel outputs inside that context;
+   an exception records failure or interruption and propagates to stop the matrix.
+   [build_report.py](../foundry/tools/build_report.py) owns report storage and
+   selection. It derives summary, event, and result paths from the selected
+   attempt directory; stale recovery writes there. JSON and text reports are
+   replaced atomically. Foundry invocation results reuse its atomic JSON writer.
+   [build_progress.py](../foundry/tools/build_progress.py)
+   renders the recorded state and log excerpts.
+   [build_artifacts.py](../foundry/tools/build_artifacts.py) extracts wheel
+   paths and metadata from Bazel events; malformed records name the source file
+   and line, while missing outputs remain visible in the inventory.
+4. [run.sh](../foundry/run.sh) handles one build invocation. It selects the
+   Foundry context through [insula.sh](../foundry/insula.sh) and
+   [insula_context.sh](../foundry/tools/insula_context.sh): rootfs, source mounts,
+   owned caches, environment, and canonical Bazel arguments.
+5. [Insula's launcher](../insula/execution/insula.sh) builds the Bubblewrap
+   command and executes it. It accepts an explicit execution context; it does
+   not select Torch packages. [estate.py](../insula/estate/estate.py) owns backing
+   paths; [lease.py](../insula/execution/lease.py) owns local resource leases.
+6. Bazel executes the actions above. The
+   [shared executor](../foundry/native/common/plan_executor.py) interprets
+   the committed build steps. The runner checks the reported wheels on disk
+   before marking a variant `built`. After a build, `--check-wheels` checks
+   the latest matrix and the ZIP metadata through
+   [build_artifacts.py](../foundry/tools/build_artifacts.py). [Runtime qualification](release-qualification.md)
+   installs and exercises a fixed candidate separately.
+
+For a failed build, [read the run records](#read-a-failed-run). For an
+implementation change, [find the owner and its tests](#make-a-change-in-its-owner).
 
 ## Follow a generic command
 
@@ -95,79 +189,6 @@ Tests live beside the rootfs owner: `prepare_test.py`, `build_rootfs_test.py`,
 They use fixtures and fake build tools; live provisioning and GPU qualification
 are separate acceptance work. The [estate lifecycle](estate.md) explains which
 state to preserve when moving between hosts.
-
-## Follow one build
-
-With a prepared estate, `foundry/build.sh --line cu129 --profile torch` builds
-the Torch family and Triton. Read the path in this order:
-
-```mermaid
-flowchart TD
-    CLI[foundry/build.sh] --> Workflow[Build variant workflow]
-    Workflow --> Inputs[Verify and prepare pinned inputs]
-    Inputs --> Run[foundry/run.sh]
-    Run --> Context[Foundry execution context]
-    Context --> Insula[Insula: projections, environment, leases]
-    Insula --> Bazel[Bazel inside the rootfs]
-    Bazel --> Native[Native actions and committed plans]
-    Native --> Wheels[Release wheels]
-    Wheels --> Evidence[Build events and durable result]
-```
-
-1. [build.sh](../foundry/build.sh) forwards arguments to
-   [build_variants.py](../foundry/tools/build_variants.py). Start at `Runner.execute`:
-   preflight, prepare inputs, then build each requested line/profile in order.
-   `main` validates arguments and reports setup errors. `_run` handles status
-   inspection, the estate lock, and the run lifecycle.
-   Preflight records estate materialization, then insula's doctor checks rootfs
-   line/lock identity and execution readiness before installed-tool verification.
-   The doctor owns those rootfs checks; the runner preserves its log and failure
-   status instead of implementing a second manifest check.
-2. [build_inputs.py](../foundry/tools/build_inputs.py) reads pinned source
-   declarations, including nested JAX inputs and the Python runtime selected by
-   the pinned Bazel module. `Asset` validates hashes, URL lists, and optional
-   distdir filenames. `InputStore` finds and installs verified bytes through
-   [bcr_mirror.py](../foundry/tools/bcr_mirror.py), which checks copied bytes
-   before atomically installing them. Acquisition is a separate workflow stage;
-   native builds remain offline.
-3. [build_session.py](../foundry/tools/build_session.py) runs each command with
-   closed stdin and an inherited estate lock. It checks for checkout edits,
-   records progress, forwards cancellation, and cleans up failed execution.
-   Its `variant` context records start and terminal states, timing, events, and
-   the last stage log. The runner validates wheel outputs inside that context;
-   an exception records failure or interruption and propagates to stop the matrix.
-   [build_report.py](../foundry/tools/build_report.py) owns report storage and
-   selection. It derives summary, event, and result paths from the selected
-   attempt directory; stale recovery writes there. JSON and text reports are
-   replaced atomically. Foundry invocation results reuse its atomic JSON writer.
-   [build_progress.py](../foundry/tools/build_progress.py)
-   renders the recorded state and log excerpts.
-   [build_artifacts.py](../foundry/tools/build_artifacts.py) extracts wheel
-   paths and metadata from Bazel events; malformed records name the source file
-   and line, while missing outputs remain visible in the inventory.
-4. [run.sh](../foundry/run.sh) handles one build invocation. It selects the
-   Foundry context through [insula.sh](../foundry/insula.sh) and
-   [insula_context.sh](../foundry/tools/insula_context.sh): rootfs, source mounts,
-   owned caches, environment, and canonical Bazel arguments.
-5. [Insula's launcher](../insula/execution/insula.sh) builds the Bubblewrap
-   command and executes it. It accepts an explicit execution context; it does
-   not select Torch packages. [estate.py](../insula/estate/estate.py) owns backing
-   paths; [lease.py](../insula/execution/lease.py) owns local resource leases.
-6. Inside the rootfs, Bazel loads [MODULE.bazel](../foundry/MODULE.bazel) and the
-   selected package rules. For a concrete example, follow
-   [PyTorch's BUILD.bazel](../foundry/native/pytorch/BUILD.bazel) to its action
-   rule, declared dependencies, and selected plan under `foundry/plans/`.
-   The shared [plan executor](../foundry/native/common/plan_executor.py) interprets
-   native build steps. [gen_plans.py](../foundry/tools/gen_plans.py) generates the
-   committed plans; it is not an extra adaptation step an operator must run.
-7. The runner checks that Bazel's reported release wheels exist, then records
-   the variant as `built`. Runtime qualification is a separate workflow under
-   [tools/release](../tools/release/); building wheels alone does not qualify
-   or promote a release.
-
-For a generic command, start directly at `insula/run.sh`.
-For shipped wheels, start at `foundry/insula.sh --release …`.
-Both paths share insula execution; they prepare different contexts.
 
 ## Know which data you are changing
 

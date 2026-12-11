@@ -3,6 +3,13 @@
 Vaso has two product surfaces: insula owns rootfs execution and estate
 projection; Foundry owns hermetic Bazel builds inside insula.
 
+## Start here
+
+1. [Preview a build](../README.md#see-a-build-before-running-it) from a checkout.
+2. [Follow a wheel](code-tour.md#follow-one-build) through the rules and source.
+3. [Build from source](first-build.md) or [run existing wheels](operator-guide.md).
+4. [Choose a first change](../CONTRIBUTING.md) and the tests that apply to it.
+
 ## Using Vaso
 
 - [Operator guide](operator-guide.md): acquisition, execution, and build entrypoints.

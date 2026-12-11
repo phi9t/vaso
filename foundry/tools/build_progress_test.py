@@ -14,6 +14,18 @@ import build_progress as b
 
 
 class BuildProgressTest(unittest.TestCase):
+    def test_log_tail_preserves_boundaries_order_and_deduplication(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            path = Path(directory) / "build.log"
+            self.assertEqual(b.tail_lines(path), [])
+            path.write_bytes(b"start\r" + b"a" * 5000 + b"\n\x1b[31merror\x1b[0m\r\nerror\x00\n")
+            self.assertEqual(b.tail_lines(path), ["error"])
+            self.assertEqual(b.tail_lines(path, count=3, width=6), ["start", "aaaaa…", "error"])
+            path.write_bytes(b"past window\n" + b" \n" * 65536 + b"\xff")
+            self.assertEqual(b.tail_lines(path, count=8), ["\ufffd"])
+            path.write_bytes(b"prefix" * 700 + b"\rstep 1\nstep 2\rstep 2\n")
+            self.assertEqual(b.tail_lines(path, count=2), ["step 1", "step 2"])
+
     def test_tmux_console_pretty_prints_matrix_and_artifacts(self):
         stream = io.StringIO()
         console = b.Console(

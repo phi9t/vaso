@@ -16,11 +16,11 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import time
 import uuid
 
-from build_inputs import digest
 from build_progress import (
     Console,
     report_text,
@@ -39,6 +39,7 @@ from build_report import (
 
 
 CANCEL_GRACE_SECONDS = 15.0
+RUN_DIRECTORY = "agents/build-variants"
 
 
 class StageFailure(RuntimeError):
@@ -47,22 +48,53 @@ class StageFailure(RuntimeError):
 
 def source_identity(repo_root: Path) -> str:
     """Detect source edits between stages, including uncommitted runner changes."""
-    names = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=repo_root,
-    ).split(b"\0")
+    # Agent evidence and retained estates can change while a build runs.
+    # Git applies --exclude only to untracked files. Indexed files stay covered.
+    try:
+        names = subprocess.check_output(
+            [
+                "git", "ls-files", "-z", "--cached", "--others",
+                "--exclude-standard", "--exclude=/.scratch/",
+            ],
+            cwd=repo_root, stderr=subprocess.PIPE,
+        ).split(b"\0")
+    except subprocess.CalledProcessError as error:
+        reason = error.stderr.decode(errors="replace").strip()
+        raise RuntimeError(
+            f"cannot read build sources in {repo_root}. Run from a Git checkout. {reason}"
+        ) from error
+    # Preserve the receipt format. One lstat covers type and all permission
+    # bits, including changes Git's executable flag does not represent.
+    root = os.fsencode(repo_root)
     result = hashlib.sha256()
+    buffer = memoryview(bytearray(128 * 1024))
     for raw in sorted(set(names) - {b""}):
-        path = repo_root / os.fsdecode(raw)
+        path = os.path.join(root, raw)
         result.update(raw + b"\0")
-        if path.is_symlink():
-            result.update(b"link\0" + os.fsencode(os.readlink(path)))
-        elif path.is_file():
-            result.update(str(path.stat().st_mode & 0o777).encode() + b"\0")
-            result.update(bytes.fromhex(digest(path)))
+        try:
+            mode = os.lstat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            mode = 0
+        if stat.S_ISLNK(mode):
+            result.update(b"link\0" + os.readlink(path))
+        elif stat.S_ISREG(mode):
+            result.update(str(mode & 0o777).encode() + b"\0")
+            content = hashlib.sha256()
+            with open(path, "rb", buffering=0) as stream:
+                while n := stream.readinto(buffer):
+                    content.update(buffer[:n])
+            result.update(content.digest())
         else:
             result.update(b"missing")
     return result.hexdigest()
+
+
+def output_base(estate: Path, line: str, profile: str) -> Path:
+    return estate / f"vaso/lines/{line}/cache/bazel/output-base-{profile}"
+
+
+def disk_cache(estate: Path, line: str) -> Path:
+    return estate / f"vaso/lines/{line}/cache/bazel/disk-cache"
 
 
 def planned_variants(
@@ -81,9 +113,7 @@ def planned_variants(
             "status": "pending",
             "targets": targets[profile],
             "build_events": str(output / f"{line}-{profile}-events.jsonl"),
-            "output_base": str(
-                estate / f"vaso/lines/{line}/cache/bazel/output-base-{profile}"
-            ),
+            "output_base": str(output_base(estate, line, profile)),
             "artifacts": [],
         }
         for line in lines
@@ -96,12 +126,8 @@ def cache_start_state(
 ) -> dict[str, object]:
     """Describe selected native cache state before materialization or preparation."""
 
-    paths = {
-        estate / f"vaso/lines/{line}/cache/bazel/output-base-{profile}"
-        for line in lines
-        for profile in profiles
-    }
-    paths.update(estate / f"vaso/lines/{line}/cache/bazel/disk-cache" for line in lines)
+    paths = {output_base(estate, line, profile) for line in lines for profile in profiles}
+    paths.update(disk_cache(estate, line) for line in lines)
     selected = sorted(paths)
     populated = []
     for path in selected:
@@ -186,7 +212,7 @@ class BuildSession:
             + "-"
             + uuid.uuid4().hex[:8]
         )
-        self.state_root = self.estate / "agents/build-variants"
+        self.state_root = self.estate / RUN_DIRECTORY
         self.output = self.state_root / run_id
         self.output.mkdir(parents=True)
         self.console = console if console is not None else Console()
@@ -338,12 +364,8 @@ class BuildSession:
             VASO_GPUS="0",
         )
         # Each variant owns outputs; retain constant sandbox paths and canonical flags.
-        env["VASO_BAZEL_OB"] = str(
-            self.estate / f"vaso/lines/{line}/cache/bazel/output-base-{profile}"
-        )
-        env["VASO_BAZEL_DISK_CACHE"] = str(
-            self.estate / f"vaso/lines/{line}/cache/bazel/disk-cache"
-        )
+        env["VASO_BAZEL_OB"] = str(output_base(self.estate, line, profile))
+        env["VASO_BAZEL_DISK_CACHE"] = str(disk_cache(self.estate, line))
         started_at = utc_now()
         started_monotonic = time.monotonic()
         entry = {
