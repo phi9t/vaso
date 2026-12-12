@@ -167,6 +167,18 @@
           "detail": "jaxlib nested Bazel archive pins changed",
           "path": "native/jaxlib/nested_http_archives.json",
           "status": "rebuild"
+        },
+        {
+          "cause": "source",
+          "detail": "jaxlib plan helper is a declared literal input",
+          "path": "native/jaxlib/committed_plan_support.py",
+          "status": "rebuild"
+        },
+        {
+          "cause": "flags",
+          "detail": "jaxlib committed plan changed",
+          "glob": "plans/jax/*/jaxlib.plan.json",
+          "status": "rebuild"
         }
       ],
       "insula_targets": [

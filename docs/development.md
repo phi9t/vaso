@@ -83,6 +83,9 @@ for every support or documentation change.
 
 ## Verification
 
+Start with `python3 -B tools/ci/check_source.py` to verify the public
+examples, static target wiring, and CPU fixtures without a GPU or estate.
+
 Use a disk-backed `TMPDIR`; estate-placement tests reject tmpfs. For a checkout
 under `.worktrees/`, set `PYTEST_ADDOPTS=--rootdir=.` so nested collection uses
 the intended root. From the repository root:

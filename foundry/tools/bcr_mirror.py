@@ -49,16 +49,9 @@ class ManifestRow:
     size: int
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _url_basename(url: str, fallback: str) -> str:
@@ -197,7 +190,7 @@ def copy_verified_archive(source: Path, dest: Path, sha256: str) -> Path:
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as directory:
         temporary = Path(directory) / "archive"
         shutil.copyfile(source, temporary)
-        actual = _sha256_file(temporary)
+        actual = digest(temporary)
         if actual != sha256:
             raise ValueError(
                 f"archive sha256 mismatch: {source}: expected {sha256}, got {actual}"
@@ -206,27 +199,42 @@ def copy_verified_archive(source: Path, dest: Path, sha256: str) -> Path:
     return dest
 
 
+def cache_file(repository_cache: Path, sha256: str) -> Path:
+    return repository_cache / "content_addressable/sha256" / sha256 / "file"
+
+
+def cache_markers(dest: Path, canonical_ids: Iterable[str]) -> Iterable[Path]:
+    for key in dict.fromkeys(canonical_ids):
+        yield dest.parent / ("id-" + hashlib.sha256(key.encode()).hexdigest())
+
+
 def seed_repository_cache(
     repository_cache: Path,
     archive: Path,
     sha256: str,
     canonical_ids: Iterable[str] = (),
 ) -> Path:
-    actual = _sha256_file(archive)
+    actual = digest(archive)
     if actual != sha256:
         raise ValueError(f"archive sha256 mismatch: {archive}: expected {sha256}, got {actual}")
-    dest = repository_cache / "content_addressable" / "sha256" / sha256 / "file"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists() or _sha256_file(dest) != sha256:
+    return _seed_verified(repository_cache, archive, sha256, canonical_ids)
+
+
+def _seed_verified(
+    repository_cache: Path, archive: Path, sha256: str, canonical_ids: Iterable[str]
+) -> Path:
+    """The caller just verified archive. Check any separate cache copy."""
+    dest = cache_file(repository_cache, sha256)
+    if dest != archive and (not dest.is_file() or digest(dest) != sha256):
         copy_verified_archive(archive, dest, sha256)
-    for canonical_id in canonical_ids:
-        marker = dest.parent / f"id-{hashlib.sha256(canonical_id.encode('utf-8')).hexdigest()}"
-        marker.touch()
+    for marker in cache_markers(dest, canonical_ids):
+        if not marker.is_file():
+            marker.touch()
     return dest
 
 
 def _verify_row_bytes(row: ManifestRow, data: bytes) -> None:
-    actual = _sha256_bytes(data)
+    actual = hashlib.sha256(data).hexdigest()
     if actual != row.sha256:
         raise ValueError(f"{row.url}: expected sha256 {row.sha256}, got {actual}")
     if row.size and len(data) != row.size:
@@ -235,45 +243,28 @@ def _verify_row_bytes(row: ManifestRow, data: bytes) -> None:
 
 def _fetch(row: ManifestRow, *, allow_network: bool, repo_root: Path) -> bytes:
     if _is_repo_url(row.url):
-        source = repo_root / _repo_url_path(row.url)
-        data = source.read_bytes()
-        _verify_row_bytes(row, data)
-        return data
-    if not allow_network:
-        raise FileNotFoundError(f"offline mode has no cached bytes for {row.url}")
-    req = urllib.request.Request(row.url, headers={"User-Agent": "vaso-bcr-mirror/1"})
-    with urllib.request.urlopen(req, timeout=120) as response:
-        data = response.read()
+        data = (repo_root / _repo_url_path(row.url)).read_bytes()
+    else:
+        if not allow_network:
+            raise FileNotFoundError(f"offline mode has no cached bytes for {row.url}")
+        req = urllib.request.Request(row.url, headers={"User-Agent": "vaso-bcr-mirror/1"})
+        with urllib.request.urlopen(req, timeout=120) as response:
+            data = response.read()
     _verify_row_bytes(row, data)
     return data
 
 
-def _materialize_registry_bytes(dest: Path, row: ManifestRow, data: bytes) -> None:
-    actual = _sha256_bytes(data)
-    if actual != row.sha256:
-        raise ValueError(f"{row.url}: expected sha256 {row.sha256}, got {actual}")
-    if row.size and len(data) != row.size:
-        raise ValueError(f"{row.url}: expected {row.size} bytes, got {len(data)}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
-
-
-def _materialize_registry_file(dest: Path, row: ManifestRow, *, allow_network: bool, repo_root: Path) -> None:
-    if dest.exists() and _sha256_file(dest) == row.sha256:
-        return
-    _materialize_registry_bytes(dest, row, _fetch(row, allow_network=allow_network, repo_root=repo_root))
-
-
-def _materialize_archive(dest: Path, row: ManifestRow, *, allow_network: bool, repo_root: Path) -> None:
-    if dest.exists() and _sha256_file(dest) == row.sha256:
+def _materialize(dest: Path, row: ManifestRow, *, allow_network: bool, repo_root: Path) -> None:
+    if dest.is_file() and digest(dest) == row.sha256:
         return
     data = _fetch(row, allow_network=allow_network, repo_root=repo_root)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as directory:
+        tmp = Path(directory) / "download"
+        tmp.write_bytes(data)
+        if row.kind in {"source-archive", "overlay", "patch"} and digest(tmp) != row.sha256:
+            raise ValueError(f"{row.url}: archive sha256 mismatch after staging")
+        os.replace(tmp, dest)
 
 
 def _write_synthetic_metadata(registry_dir: Path, rows: Iterable[ManifestRow]) -> None:
@@ -327,23 +318,16 @@ def acquire(
 
     counts = {"registry": 0, "archives": 0, "repository_cache": 0}
     for row in rows:
+        archive = archive_rows.get((row.module, row.version))
         if row.kind == "source-archive":
-            archive = archive_store_path(bcr_root, row)
-            _materialize_archive(archive, row, allow_network=allow_network, repo_root=repo_root)
-            seed_repository_cache(
-                repository_cache,
-                archive,
-                row.sha256,
-                canonical_ids=(row.url, archive_file_url(row)),
-            )
             counts["archives"] += 1
-            counts["repository_cache"] += 1
-            continue
+            dest = archive_store_path(bcr_root, row)
+        else:
+            counts["registry"] += 1
+            dest = registry_dir / registry_relative_path(row)
         if row.kind in {"source-json", "source-json-original"}:
-            archive = archive_rows.get((row.module, row.version))
             if archive is None:
                 raise ValueError(f"{row.module}@{row.version} source.json has no source-archive row")
-            dest = registry_dir / registry_relative_path(row)
             original_path = bcr_root / "originals" / "sha256" / row.sha256
             if not allow_network and dest.exists():
                 rewritten_doc = json.loads(dest.read_text(encoding="utf-8"))
@@ -351,12 +335,11 @@ def acquire(
                 actual_urls = rewritten_doc.get("urls", [rewritten_doc.get("url")])
                 if actual_urls != [expected_url] or "mirror_urls" in rewritten_doc:
                     raise ValueError(f"{dest}: expected local-only archive URL {expected_url}")
-                if not original_path.is_file() or _sha256_file(original_path) != row.sha256:
+                if not original_path.is_file() or digest(original_path) != row.sha256:
                     raise ValueError(f"{dest}: missing or mismatched pinned source.json original; provision the mirror first")
                 expected = rewrite_source_json(original_path.read_bytes(), archive)
                 if dest.read_bytes() != expected:
                     raise ValueError(f"{dest}: rewritten source.json differs from pinned original")
-                counts["registry"] += 1
                 continue
             original = _fetch(row, allow_network=allow_network, repo_root=repo_root)
             original_path.parent.mkdir(parents=True, exist_ok=True)
@@ -364,31 +347,18 @@ def acquire(
             rewritten = rewrite_source_json(original, archive)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(rewritten)
-            counts["registry"] += 1
             continue
-        if row.kind in {"overlay", "patch"}:
-            registry_file = registry_dir / registry_relative_path(row)
-            _materialize_registry_file(registry_file, row, allow_network=allow_network, repo_root=repo_root)
-            archive = archive_rows.get((row.module, row.version))
+        _materialize(dest, row, allow_network=allow_network, repo_root=repo_root)
+        if row.kind == "source-archive":
+            canonical_ids = [row.url, archive_file_url(row)]
+        elif row.kind in {"overlay", "patch"}:
             canonical_ids = [row.url, registry_file_url(registry_name, row)]
             if archive is not None:
                 canonical_ids.extend([archive.url, archive_file_url(archive)])
-            seed_repository_cache(
-                repository_cache,
-                registry_file,
-                row.sha256,
-                canonical_ids=canonical_ids,
-            )
-            counts["registry"] += 1
-            counts["repository_cache"] += 1
+        else:
             continue
-        _materialize_registry_file(
-            registry_dir / registry_relative_path(row),
-            row,
-            allow_network=allow_network,
-            repo_root=repo_root,
-        )
-        counts["registry"] += 1
+        _seed_verified(repository_cache, dest, row.sha256, canonical_ids)
+        counts["repository_cache"] += 1
 
     _write_synthetic_metadata(registry_dir, rows)
     return counts
@@ -407,7 +377,11 @@ def verify(manifest: Path, estate_root: Path, *, registry_name: str = "current")
     for row in rows:
         if row.kind == "source-archive":
             path = archive_store_path(bcr_root, row)
-            _verify_row_bytes(row, path.read_bytes())
+            if row.size and (size := path.stat().st_size) != row.size:
+                raise ValueError(f"{row.url}: expected {row.size} bytes, got {size}")
+            actual = digest(path)
+            if actual != row.sha256:
+                raise ValueError(f"{row.url}: expected sha256 {row.sha256}, got {actual}")
         elif row.kind in {"source-json", "source-json-original"}:
             original = (bcr_root / "originals/sha256" / row.sha256).read_bytes()
             _verify_row_bytes(row, original)

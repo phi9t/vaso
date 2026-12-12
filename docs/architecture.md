@@ -5,6 +5,20 @@ and other inputs relevant to execution must be under the rootfs seen by the
 process. Host directories provide backing storage and explicit projections.
 Bazel separately declares the files and tools each build action consumes.
 
+## Execution boundaries
+
+| Where | Who makes the decision | Output |
+| --- | --- | --- |
+| Checkout | [Foundry selectors](../foundry/tools/build_selection.py) pick a CUDA line and package profile. | A list of Bazel labels, build switches and required archives. |
+| Host | [The runner](../foundry/tools/build_variants.py) locks one estate and stages planned inputs. | Reusable archives and a run directory. |
+| Filesystem boundary | [Insula](../insula/execution/insula.sh) exposes the workspace, tools and selected devices. | A process with a declared filesystem and environment. |
+| Inside Insula | [Bazel rules](../foundry/native/) consume explicit dependencies and package plans. | Package outputs, wheels and build events. |
+| Runtime | [Qualification](release-qualification.md) installs and tests a fixed set of artifacts. | Evidence for the exact candidate. |
+
+Only the first row is needed for `--explain`. [Follow one build](code-tour.md#follow-one-build)
+to see the handoff between these owners. For a command without Bazel, go
+straight to the [Insula guide](insula.md).
+
 ## Code ownership
 
 ```text

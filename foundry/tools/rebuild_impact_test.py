@@ -395,6 +395,36 @@ class RebuildImpactFastTest(unittest.TestCase):
         )
         return proc.returncode, proc.stdout, proc.stderr
 
+    def test_untracked_paths_preserve_custom_roots_globs_and_unrelated_files(self) -> None:
+        with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+            repo = init_repo(Path(tmp))
+            manifest = repo / "graph/plans/native-inputs.json"
+            doc = json.loads(manifest.read_text())
+            doc["packages"]["zlib-ng"]["inputs"].append({"path": "extra/data", "cause": "source"})
+            doc["packages"]["pytorch"]["inputs"].append({"glob": "*/[ab].cfg", "cause": "flags"})
+            write(manifest, json.dumps(doc))
+            git(repo, "commit", "-qam", "custom inputs")
+            paths = [".scratch/result", "graph/extra/data/a", "other/a.cfg"]
+            for path in paths:
+                write(repo / path, "input\n")
+            rc, report, _ = self.run_tool(repo, "--fast", "--worktree")
+            self.assertEqual(rc, 10)
+            self.assertEqual(report["changed_paths"], paths)
+            for package, path in zip(("zlib-ng", "pytorch"), paths[1:]):
+                self.assertEqual([cause["path"] for cause in report["packages"][package]["causes"]], [path])
+
+    def test_staged_binary_and_newline_paths_do_not_hide_later_changes(self) -> None:
+        with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+            repo = init_repo(Path(tmp))
+            paths = ["graph/first.bin", "graph/new\nline.bin", "graph/native/zlib_ng/source.sha256"]
+            for path in paths:
+                (repo / path).write_bytes(b"zero\0\nHEAD:graph/run.sh\n")
+            git(repo, "add", ".")
+            rc, report, error = self.run_tool(repo, "--fast", "--staged")
+            self.assertEqual(rc, 10, error)
+            self.assertEqual(report["changed_paths"], sorted(paths))
+            self.assertEqual(report["packages"]["zlib-ng"]["status"], "rebuild")
+
     def test_text_output_omits_unchanged_packages(self) -> None:
         report = {
             "mode": "fast",
@@ -447,6 +477,24 @@ class RebuildImpactFastTest(unittest.TestCase):
         self.assertEqual(by_path["native/triton/upstream_pins.json"]["cause"], "source")
         self.assertEqual(by_glob["plans/torch/*/triton.plan.json"]["cause"], "flags")
         self.assertEqual(by_glob["plans/torch/*/triton.plan.json"]["status"], "rebuild")
+
+    def test_jax_literal_and_committed_plans_trigger_only_jaxlib(self) -> None:
+        for path in (
+            "native/jaxlib/committed_plan_support.py",
+            "plans/jax/cu129/jaxlib.plan.json",
+            "plans/jax/cu130/jaxlib.plan.json",
+        ):
+            with self.subTest(path=path), tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+                repo = init_repo(Path(tmp), "foundry")
+                write(repo / "foundry/plans/native-inputs.json", checked_in_manifest().read_text())
+                write(repo / "foundry" / path, "old")
+                git(repo, "add", ".")
+                git(repo, "commit", "-q", "-m", "JAX plan")
+                write(repo / "foundry" / path, "new")
+                rc, payload, stderr = self.run_tool(repo, "--fast", "--worktree")
+                self.assertEqual(rc, 10, stderr)
+                affected = {p for p, item in payload["packages"].items() if item["status"] != "unchanged"}
+                self.assertEqual(affected, {"jaxlib"})
 
     def test_default_manifest_models_leaf_action_deps(self) -> None:
         manifest = rebuild_impact.default_manifest()
@@ -1163,6 +1211,24 @@ class RebuildImpactFastTest(unittest.TestCase):
         self.assertIn("PACKAGE py_protobuf rebuild", stdout)
         self.assertIn("PACKAGE pytorch rebuild", stdout)
 
+    def test_shared_installer_reaches_only_consumers_and_dependents(self) -> None:
+        with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+            repo = init_repo_rule_native_fixture_repo(Path(tmp))
+            helper = repo / "graph/native/common/source_prefix.bzl"
+            write(helper, "old\n")
+            write(
+                repo / "graph/native/protobuf/protobuf.bzl",
+                'load("//native/common:source_prefix.bzl", "build_source_prefix")\n',
+            )
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "shared installer")
+            write(helper, "new\n")
+            rc, payload, _ = self.run_tool(repo, "--fast", "--base", "HEAD", "--worktree")
+
+        self.assertEqual(rc, 10)
+        affected = {p for p, item in payload["packages"].items() if item["status"] != "unchanged"}
+        self.assertEqual(affected, {"protobuf", "py_protobuf", "pytorch"})
+
     def test_fast_reports_n1_5_generated_repo_manifest_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
             repo, base_ref, head_ref = init_n1_5_fixture_repo(Path(tmp))
@@ -1236,6 +1302,23 @@ class RebuildImpactExactTest(unittest.TestCase):
                     snapshot = json.loads((evidence / "head-actions.json").read_text())["ZlibNgActionPrefix"]
                     self.assertFalse(snapshot["unverified_inputs"])
                     self.assertIn(input_path, snapshot["input_digests"])
+
+    def test_snapshot_batch_keeps_literal_names_modes_links_and_missing_inputs(self) -> None:
+        with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+            repo = init_repo(Path(tmp))
+            root = repo / "graph/native/zlib_ng"
+            name = "native/zlib_ng/a [1]\nfile"
+            write(repo / "graph" / name, "data")
+            (repo / "graph" / name).chmod(0o755)
+            (root / "alias").symlink_to(Path(name).name)
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "source fixtures")
+            context = rebuild_impact.InputContentContext(repo_root=repo, ref="HEAD")
+            paths = [name, "native/zlib_ng/alias", "native/zlib_ng/missing", "native/zlib_ng"]
+            digests, missing = context.digest_inputs(paths)
+            expected = "git-blob:" + git(repo, "rev-parse", f"HEAD:graph/{name}") + ":executable=1"
+            self.assertEqual(digests, {name: expected, paths[1]: expected})
+            self.assertEqual(missing, dict.fromkeys(paths[2:], "unverified-content"))
 
     def test_git_source_input_identity_tracks_executable_mode(self) -> None:
         with tempfile.TemporaryDirectory(dir=scratch_parent()) as temp:

@@ -220,6 +220,33 @@ class BcrMirrorTest(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), archive.read_bytes())
                 self.assertEqual(len(list(dest.parent.glob("id-*"))), 1)
 
+    def test_offline_mirror_verifies_each_copy_and_repairs_only_the_cache(self):
+        with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
+            root = Path(tmp)
+            payload = b"pinned archive"
+            sha = hashlib.sha256(payload).hexdigest()
+            manifest = root / "manifest.tsv"
+            manifest.write_text(
+                f"lib\t1\tsource-archive\thttps://a/lib.tgz\t{sha}\t{len(payload)}\n"
+            )
+            archive = root / "sources/bcr/archives/sha256" / sha / "lib.tgz"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(payload)
+            cache = root / "vaso/cache/bazel/repository-cache/content_addressable/sha256" / sha / "file"
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b"wrong")
+            bcr_mirror.acquire(manifest, root, allow_network=False)
+            self.assertEqual(cache.read_bytes(), payload)
+            with patch.object(bcr_mirror, "digest", wraps=bcr_mirror.digest) as reads:
+                bcr_mirror.acquire(manifest, root, allow_network=False)
+                self.assertCountEqual([call.args[0] for call in reads.call_args_list], [archive, cache])
+            self.assertEqual(bcr_mirror.verify(manifest, root), 1)
+            archive.write_bytes(b"!" * len(payload))
+            with self.assertRaisesRegex(FileNotFoundError, "offline mode"):
+                bcr_mirror.acquire(manifest, root, allow_network=False)
+            with self.assertRaisesRegex(ValueError, "expected sha256"):
+                bcr_mirror.verify(manifest, root)
+
     def test_seed_repository_cache_copies_verified_archive_by_sha(self) -> None:
         with tempfile.TemporaryDirectory(dir=scratch_parent()) as tmp:
             root = Path(tmp)

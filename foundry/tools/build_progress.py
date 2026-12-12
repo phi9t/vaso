@@ -17,6 +17,43 @@ SUCCESS_STATES = {"built", "passed", "prepared"}
 FAILURE_STATES = {"abandoned", "failed", "interrupted"}
 
 
+def plan_text(plan: dict) -> str:
+    """Render a static build plan separately from live estate status."""
+    prepare = plan["mode"] == "prepare-only"
+    lines = [
+        "Foundry build plan (read-only)",
+        " → ".join(plan["phases"]),
+        f"Preflight checks an owned estate ({plan['required_gib']} GiB required), "
+        "matching rootfs and tools for each CUDA line.",
+        "Preparation verifies pinned inputs by SHA-256. "
+        + ("Missing pins may use HTTPS." if plan["fetch"] else "Downloads are disabled."),
+    ]
+    if plan["seed_estate"]:
+        lines.append("The seed supplies verified source archives only.")
+    lines.append(
+        "\nSelected targets (stops after preparation)"
+        if prepare
+        else "\nOffline builds in order (one output base per variant, disk cache per line)"
+    )
+    for row in plan["variants"]:
+        lines.append(f"  {row['line']} / {row['profile']}")
+        lines.extend(f"    {target}" for target in row["targets"])
+        if not prepare:
+            lines.append(f"    Output base  {row['output_base']}")
+            lines.append(f"    Disk cache   {row['disk_cache']}")
+    if plan["local_inputs"]:
+        lines.append("\nRequired locally even with --fetch (estate or --seed-estate)")
+        lines.append("Supply these archives under sources/native/distdir/ in either estate.")
+        for pin in plan["local_inputs"]:
+            lines.append(f"  {pin['owner']}  {pin['filename']}\n    SHA-256  {pin['sha256']}")
+    lines.extend([
+        f"\nRun summary  {plan['summary_path']}",
+        "To run, set VASO_ESTATE_ROOT or pass --estate-root and omit --explain and --json.",
+        "Check progress with foundry/build.sh --status using the same estate.",
+    ])
+    return "\n".join(lines)
+
+
 def format_duration(seconds: Any) -> str:
     try:
         value = float(seconds)
@@ -59,18 +96,28 @@ def tail_lines(path: Path, *, count: int = 1, width: int = 180) -> list[str]:
 
     try:
         with path.open("rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - 128 * 1024))
-            text = handle.read().decode("utf-8", errors="replace")
+            size = handle.seek(0, os.SEEK_END)
+            # Most polls need just the latest line. Expand to the original
+            # window for long lines, duplicate progress or sparse output.
+            for window in (4096, 128 * 1024):
+                start = max(0, size - window)
+                handle.seek(start)
+                raw = handle.read(size - start).decode("utf-8", errors="replace")
+                rows = raw.splitlines()
+                complete = not start or window == 128 * 1024
+                if rows and not complete:
+                    del rows[0]  # May start inside a line or UTF-8 sequence.
+                lines = []
+                for row in reversed(rows):
+                    line = _clean_line(row, width)
+                    if line and (not lines or line != lines[-1]):
+                        lines.append(line)
+                        if len(lines) == count:
+                            break
+                if complete or 0 < count <= len(lines):
+                    return lines[::-1][-count:]
     except OSError:
         return []
-    lines = []
-    for raw in text.replace("\r", "\n").splitlines():
-        line = _clean_line(raw, width)
-        if line and (not lines or line != lines[-1]):
-            lines.append(line)
-    return lines[-count:]
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> list[str]:

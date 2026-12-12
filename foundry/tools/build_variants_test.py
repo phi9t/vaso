@@ -17,10 +17,22 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 TEST_TMP_ROOT = Path(os.environ.get("TEST_TMPDIR") or os.environ.get("TMPDIR") or tempfile.gettempdir())
 sys.path.insert(0, str(HERE))
+import build_session
 import build_variants as b
 
 
 class BuildVariantsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Only the matrix is under test here. Use a tiny real Git repository
+        # for run receipts, even when these tests ship in a source archive.
+        # build_session_test separately exercises edits between stages.
+        repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT)))
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        (repo / "BUILD.bazel").write_text("# fixture\n")
+        identify = build_session.source_identity
+        cls.enterClassContext(patch.object(build_session, "source_identity", lambda root: identify(repo)))
+
     def test_help_names_the_supported_build_command(self):
         result = subprocess.run(
             [str(HERE.parent / "build.sh"), "--help"],
@@ -28,6 +40,115 @@ class BuildVariantsTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("usage: foundry/build.sh "), result.stdout)
+
+    def test_explain_reads_only_checked_in_recipes(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            root = Path(directory)
+            cmd = [str(HERE.parent / "build.sh"), "--explain"]
+            options = dict(cwd=root, env={"PATH": os.environ["PATH"]},
+                           text=True, capture_output=True, check=True)
+            result = subprocess.run(cmd, **options)
+            self.assertIn("cu129 / torch", result.stdout)
+            self.assertNotIn("cu130 /", result.stdout)
+            self.assertNotIn(" / jax", result.stdout)
+            self.assertIn("Downloads are disabled", result.stdout)
+            self.assertIn("foundry/build.sh --status", result.stdout)
+            preview = cmd + [
+                "--json", "--fetch", "--prepare-only", "--profile", "jax",
+                "--estate-root", str(root / "estate"), "--seed-estate", str(root / "seed"),
+            ]
+            result = subprocess.run(preview, **options)
+            self.assertEqual(result.stdout, subprocess.run(preview, **options).stdout)
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertNotIn(directory, result.stdout)
+            plan = json.loads(result.stdout)
+            self.assertEqual(plan["mode"], "prepare-only")
+            self.assertTrue(plan["fetch"] and plan["seed_estate"])
+            self.assertEqual(plan["phases"], ["preflight", "input preparation"])
+            self.assertEqual(plan["variants"][0]["build_argv"], [])
+            self.assertEqual(plan["variants"][0]["profile"], "jax")
+            self.assertEqual(plan["local_inputs"], [])
+
+    def test_explain_rejects_invalid_combinations_before_opening_estate(self):
+        for args in (
+            ["--json"], ["--status", "--explain"], ["--explain", "--line", "wrong"],
+            ["--explain", "--status-interval", "nan"],
+        ):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), patch.object(b, "_run") as run:
+                with self.assertRaises(SystemExit) as err:
+                    b.main(["--estate-root", "unused", *args])
+                self.assertEqual(err.exception.code, 2)
+                run.assert_not_called()
+
+    def test_explain_lists_only_pins_without_an_eligible_mirror(self):
+        assets = [
+            b.Asset("mixed", "f" * 64, ("http://legacy.test/a", "https://mirror.test/a")),
+            b.Asset("private", "c" * 64, ("https://source.invalid/c",)),
+            b.Asset("legacy", "b" * 64, ("http://legacy.test/b",)),
+        ]
+        with patch.object(b, "selected_assets", return_value=assets), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(b.main(["--explain", "--json", "--fetch"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["local_inputs"], [
+            {"owner": "legacy", "filename": "b", "sha256": "b" * 64},
+            {"owner": "private", "filename": "c", "sha256": "c" * 64},
+        ])
+
+    def test_check_wheels_reads_only_latest_build_and_rejects_damaged_files(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            estate = Path(directory)
+            state = estate / b.RUN_DIRECTORY
+            summary = state / "run" / "summary.json"
+            summary.parent.mkdir(parents=True)
+            (state / "latest.json").write_text(json.dumps({"summary": str(summary)}))
+            base = b.output_base(estate, "cu129", "jax")
+            wheel = base / "execroot/_main/native/jaxlib/jaxlib_release_wheels_wheelhouse/jaxlib.whl"
+            wheel.parent.mkdir(parents=True)
+            artifact = {"path": str(wheel)}
+            variant = {"line": "cu129", "profile": "jax", "status": "built", "artifacts": [artifact]}
+            report = {
+                "status": "built", "lines": ["cu129"], "profiles": ["jax"], "variants": [variant]
+            }
+
+            def check(ok=False):
+                original = json.dumps(report)
+                summary.write_text(original)
+                result = subprocess.run(
+                    [HERE.parent / "build.sh", "--estate-root", estate, "--check-wheels"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(summary.read_text(), original)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.returncode, 0 if ok else 2, result.stderr)
+                if ok:
+                    self.assertEqual(result.stdout.strip(), str(wheel))
+                else:
+                    self.assertFalse(result.stdout)
+                return result.stderr
+
+            with zipfile.ZipFile(wheel, "w") as handle:
+                handle.writestr("jaxlib.dist-info/WHEEL", "Wheel-Version: 1.0")
+            artifact["size_bytes"] = wheel.stat().st_size
+            check(ok=True)
+            report["status"] = "prepared"
+            self.assertIn("completed build", check())
+            report["status"] = "built"
+            report["lines"].append("cu130")
+            self.assertIn("matrix", check())
+            report["lines"].pop()
+            wheel.write_bytes(b"truncated")
+            self.assertIn("size changed", check())
+            artifact["size_bytes"] = wheel.stat().st_size
+            self.assertIn("invalid wheel ZIP", check())
+            with zipfile.ZipFile(wheel, "w") as handle:
+                handle.writestr("unrelated", "not a wheel")
+            artifact["size_bytes"] = wheel.stat().st_size
+            self.assertIn(".dist-info/WHEEL", check())
+            artifact["path"] = str(estate / "unrelated.whl")
+            self.assertIn("location", check())
+            variant["artifacts"] = []
+            self.assertIn("missing wheel targets", check())
 
     def make_runner(self, temp):
         args = argparse.Namespace(
@@ -480,6 +601,96 @@ class BuildVariantsTest(unittest.TestCase):
             self.assertTrue(all(a["exists"] for a in failed["artifacts"]))
             self.assertTrue(all(a["size_bytes"] == 5 for a in failed["artifacts"]))
 
+    def test_fetch_uses_only_matching_selected_plan_mirrors_for_placeholders(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            root = Path(directory)
+            runner = self.make_runner(root)
+            runner.args.fetch = True
+            runner.root, runner.lines, runner.profiles = root, ["cu130"], ["jax"]
+            asset = b.Asset("source", "b" * 64, ("https://source.invalid/src",))
+            mirror = "https://upstream.test/src"
+            plans = root / "foundry/plans/jax/cu130"
+            plans.mkdir(parents=True)
+            (plans / "jaxlib.plan.json").write_text(json.dumps({"sources": [
+                {"sha256": asset.sha256, "urls": [
+                    "http://legacy.test/src", *asset.urls, mirror, mirror,
+                ]},
+            ]}))
+            wrong = b.Asset("source", "a" * 64, asset.urls)
+            self.assertEqual(list(b.fetch_urls(wrong, runner.mirrors)), [])
+            self.assertEqual(list(b.fetch_urls(asset, runner.mirrors)), [mirror])
+            with patch.object(runner.run, "stage", side_effect=InterruptedError) as stage:
+                with self.assertRaises(InterruptedError):
+                    runner.prepare_asset(asset)
+            self.assertEqual(stage.call_args.args[1][-1], mirror)
+            self.assertNotIn(mirror, asset.canonical_ids)
+
+    def test_fetch_uses_verified_https_for_the_exact_libedit_pin_only(self):
+        asset = next(a for a in b.selected_assets(b.ROOT, ["torch"]) if a.owner == "libedit_native")
+        legacy = "http://thrysoee.dk/editline/libedit-20251016-3.1.tar.gz"
+        self.assertEqual(asset.urls, (legacy,))
+        self.assertEqual(b.local_assets([asset], {}), [])
+        for other in (
+            b.Asset("different", asset.sha256, asset.urls),
+            b.Asset(asset.owner, "a" * 64, asset.urls),
+            b.Asset(asset.owner, asset.sha256, (legacy + ".old",)),
+        ):
+            self.assertEqual(list(b.fetch_urls(other, {})), [])
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            runner = self.make_runner(Path(directory))
+            runner.args.fetch = True
+            with patch.object(runner.run, "stage", side_effect=InterruptedError) as stage:
+                with self.assertRaises(InterruptedError):
+                    runner.prepare_asset(asset)
+            command = stage.call_args.args[1]
+            self.assertEqual(command[-1], "https://thrysoee.dk/editline/libedit-20251016-3.1.tar.gz")
+            self.assertIn("INSULA_FETCH_SHA256=" + asset.sha256, command)
+            self.assertEqual(set(asset.canonical_ids), {legacy})
+
+    def test_fetch_checks_all_local_pins_before_modules_and_reuses_verified_paths(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            runner = self.make_runner(Path(directory))
+            runner.args.fetch = True
+            seed = runner.inputs.seed_estate / "sources/native/distdir"
+            seed.mkdir(parents=True)
+            local = [
+                b.Asset(name, hashlib.sha256(name.encode()).hexdigest(),
+                        (f"https://source.invalid/{name}.tar",))
+                for name in ("missing", "known", "corrupt")
+            ]
+            remote = b.Asset("runtime", "a" * 64, ("https://mirror.test/runtime",))
+            (seed / "known.tar").write_bytes(b"known")
+            (seed / "corrupt.tar").write_bytes(b"wrong")
+            with (
+                patch.object(b, "selected_assets", return_value=[remote, *local]),
+                patch.object(b, "rules_python_asset_from_mirror", return_value=remote) as runtime,
+                patch.object(runner.run, "stage") as stage,
+                patch.object(runner.inputs, "find", wraps=runner.inputs.find) as find,
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"corrupt.tar.*missing.tar.*--seed-estate"):
+                    runner.prepare_inputs()
+                stage.assert_not_called()
+                runtime.assert_not_called()
+                self.assertCountEqual([c.args[0] for c in find.call_args_list], local)
+                missing = json.loads((runner.run.output / "missing-inputs.json").read_text())
+                self.assertEqual(
+                    [(m["filename"], m["sha256"]) for m in missing],
+                    [("corrupt.tar", local[2].sha256), ("missing.tar", local[0].sha256)],
+                )
+                self.assertFalse((runner.estate / "vaso/cache").exists())
+
+                for pin in local:
+                    (seed / (pin.owner + ".tar")).write_bytes(pin.owner.encode())
+                find.reset_mock()
+                with patch.object(runner, "prepare_asset") as prepare:
+                    runner.prepare_inputs()
+                self.assertEqual([c.args[0] for c in stage.call_args_list], ["modules"])
+                self.assertCountEqual([c.args[0] for c in find.call_args_list], local)
+                self.assertEqual(
+                    [c.args for c in prepare.call_args_list],
+                    [(remote, None)] + [(pin, seed / (pin.owner + ".tar")) for pin in local],
+                )
+
     def test_bad_download_cannot_become_a_cached_input(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
             r = self.make_runner(Path(directory))
@@ -537,6 +748,59 @@ class BuildVariantsTest(unittest.TestCase):
             cached = runner.inputs.find(asset)
             self.assertEqual(cached.read_bytes(), payload)
             self.assertIn("repository-cache", cached.parts)
+
+    def test_warm_offline_inputs_are_read_once_and_repaired_when_incomplete(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            runner = self.make_runner(Path(directory))
+            source = Path(directory) / "wheel"
+            source.write_bytes(b"pinned wheel")
+            asset = b.Asset("wheel", b.digest(source), ("https://a/wheel",), "pkg.whl")
+            runner.inputs.install(asset, source)
+            cached = runner.inputs.find(asset)
+            wheel = runner.estate / "sources/jax/distdir/pkg.whl"
+            marker = next(cached.parent.glob("id-*"))
+            runner.run.stage = lambda *_: None
+            with (
+                patch.object(b, "selected_assets", return_value=[]),
+                patch.object(b, "rules_python_asset_from_mirror", return_value=asset),
+            ):
+                with patch("hashlib.file_digest", wraps=hashlib.file_digest) as reads:
+                    runner.prepare_inputs()
+                    self.assertCountEqual(
+                        [Path(call.args[0].name) for call in reads.call_args_list], [cached, wheel]
+                    )
+                marker.unlink()
+                wheel.unlink()
+                runner.prepare_inputs()
+                self.assertTrue(marker.is_file())
+                self.assertEqual(wheel.read_bytes(), source.read_bytes())
+                cached.write_bytes(b"corrupt blob")
+                runner.prepare_inputs()
+                self.assertEqual(cached.read_bytes(), source.read_bytes())
+                wheel.write_bytes(b"conflict")
+                with self.assertRaisesRegex(RuntimeError, "conflicting nested"):
+                    runner.prepare_inputs()
+                self.assertEqual(wheel.read_bytes(), b"conflict")
+
+    def test_missing_offline_inventory_is_complete_before_any_admission(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
+            runner = self.make_runner(Path(directory))
+            runner.run.stage = lambda *_: None
+            assets = [b.Asset(name, hashlib.sha256(name.encode()).hexdigest(), ("https://a/" + name,))
+                      for name in ("missing", "known", "corrupt")]
+            downloads = runner.estate / "vaso/cache/build-inputs"
+            downloads.mkdir(parents=True)
+            (downloads / assets[1].sha256).write_bytes(b"known")
+            (downloads / assets[2].sha256).write_bytes(b"bad")
+            with (
+                patch.object(b, "selected_assets", return_value=assets[:2]),
+                patch.object(b, "rules_python_asset_from_mirror", return_value=assets[2]),
+                self.assertRaisesRegex(RuntimeError, "2 pinned inputs missing"),
+            ):
+                runner.prepare_inputs()
+            missing = json.loads((runner.run.output / "missing-inputs.json").read_text())
+            self.assertEqual([a["owner"] for a in missing], ["missing", "corrupt"])
+            self.assertFalse((runner.estate / "vaso/cache/bazel/repository-cache").exists())
 
     def test_failed_doctor_is_recorded_before_tooling_acquisition_or_builds(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as directory:
@@ -636,6 +900,30 @@ class BuildVariantsTest(unittest.TestCase):
             self.assertIn("--offline", modules)
             pointer = json.loads((estate / "agents/build-variants/latest.json").read_text())
             saved = json.loads(Path(pointer["summary"]).read_text())
+            # The preview must agree with every real command and cache, modulo
+            # the estate and run ID that only exist at execution time.
+            with redirect_stdout(io.StringIO()) as preview:
+                self.assertEqual(b.main(["--explain", "--json", "--line", "all", "--profile", "all"]), 0)
+            run_id = Path(pointer["summary"]).parent.name
+            plan = json.loads(preview.getvalue())
+
+            def resolve(path):
+                return path.replace("$VASO_ESTATE_ROOT", str(estate)).replace("<run-id>", run_id)
+
+            self.assertEqual(plan["schema_version"], 1)
+            self.assertEqual(len(plan["local_inputs"]), 1)
+            self.assertTrue(plan["local_inputs"][0]["owner"].startswith("pytorch_"))
+            self.assertEqual(plan["phases"], ["preflight", "input preparation", "native builds"])
+            self.assertEqual(resolve(plan["summary_path"]), pointer["summary"])
+            for row, (_, command, env), actual in zip(
+                plan["variants"], builds, saved["variants"], strict=True
+            ):
+                self.assertEqual([resolve(arg) for arg in row["build_argv"]], command)
+                self.assertEqual(resolve(row["disk_cache"]), env["VASO_BAZEL_DISK_CACHE"])
+                for key in ("line", "profile", "targets"):
+                    self.assertEqual(row[key], actual[key])
+                for key in ("output_base", "build_events"):
+                    self.assertEqual(resolve(row[key]), actual[key])
             self.assertEqual(saved["status"], "built")
             self.assertEqual([v["status"] for v in saved["variants"]], ["built"] * 4)
             self.assertEqual([len(v["artifacts"]) for v in saved["variants"]], [4, 1, 4, 1])
@@ -740,7 +1028,7 @@ class BuildVariantsTest(unittest.TestCase):
             calls = []
             r.run.stage = lambda *args: calls.append(args)
             r.inputs.find = lambda _: Path(directory)
-            r.prepare_asset = lambda _: None
+            r.prepare_asset = lambda asset, verified: None
             with (
                 patch.object(
                     b,
